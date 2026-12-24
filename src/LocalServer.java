@@ -249,10 +249,14 @@ public class LocalServer {
         http = HttpServer.create(new InetSocketAddress(configuredBind(), PORT), 32);
         loadPersistedLocusMatrixJobs();
 
-        // ── Example data (the article's 30 datasets, from Zenodo) ────────
+        // ── Example data (the article's 35 datasets, from Zenodo) ────────
         http.createContext("/api/example-data/", this::exampleDataEndpoint);
         http.createContext("/api/pack/", this::packEndpoint);
         http.createContext("/api/sce2g/info", this::sce2gInfoEndpoint);
+        http.createContext("/api/gnomad/af", this::gnomadAfEndpoint);
+        http.createContext("/api/gene-constraint", this::geneConstraintEndpoint);
+        http.createContext("/api/meta-analysis", this::metaAnalysisEndpoint);
+        http.createContext("/api/sample-overlap", this::sampleOverlapEndpoint);
 
         // ── Project-scoped API (Step 6) ──────────────────────────────────
         http.createContext("/api/projects/process", this::processProjects);
@@ -620,9 +624,7 @@ public class LocalServer {
     private Map<String, Object> sce2gInfo(String preset) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("available", Sce2gLinks.available());
-        m.put("resource", "scE2G");
-        m.put("citation", Sce2gLinks.citation());
-        m.put("threshold", Sce2gLinks.thresholdText());
+        m.putAll(Sce2gLinks.sourceInfo(Sce2gLinks.select(preset)));
         m.put("preset", preset);
         List<Object> presets = new ArrayList<>();
         for (String[] p : Sce2gLinks.presets()) {
@@ -901,8 +903,9 @@ public class LocalServer {
     /** Actions that need a project's GWAS summary statistics, which example data does not include. */
     private static final Set<String> RESULTS_ONLY_BLOCKED = new HashSet<>(Arrays.asList(
         "analysis/build-base", "analysis/run", "analysis/run-all", "heritability/run", "sample-size/apply",
-        "update-locus", "create-locus", "split-locus", "delete-locus", "merge-loci", "undo-mutation", "reorder-loci",
-        "qc"));
+        "update-locus", "create-locus", "split-locus", "delete-locus", "merge-loci", "undo-mutation", "reorder-loci"));
+    // "qc" and "gnomad-check" are not blocked here: on a results-only project they show the result saved in the pack
+    // (servedSavedResult) and refuse only a recompute
 
     private static boolean isResultsOnly(String projectId) {
         ProjectMetadata pm = ProjectMetadata.load(new File("projects", projectId).getAbsolutePath());
@@ -1050,6 +1053,10 @@ public class LocalServer {
             projectProgressEndpoint(ex, projectId);
         } else if (action.equals("qc")) {
             projectQc(ex, projectId, projectDir);
+        } else if (action.equals("gnomad-check")) {
+            projectGnomadCheck(ex, projectId, projectDir);
+        } else if (action.equals("gnomad-af")) {
+            projectGnomadAf(ex, projectDir);
         } else if (action.equals("evidence")) {
             if ("POST".equalsIgnoreCase(ex.getRequestMethod())) {
                 projectEvidenceUpload(ex, projectId, projectDir);
@@ -1116,6 +1123,359 @@ public class LocalServer {
 
     // GET /api/project/{id}/qc — genomic inflation (lambda_GC), cached by GWAS-file content hash;
     // optionally accepts a POST with a user-supplied LDSC intercept to compute the attenuation ratio.
+    // ── Meta-analysis of several projects into a new project ────────────
+    // ── Sample overlap: null-Z correlation of every chosen pair, kept in output/sample_overlap.json ──
+    static final class OverlapJob {
+        volatile String state = "running", error;
+        volatile int done, total;
+        final List<String> log = Collections.synchronizedList(new ArrayList<>());
+    }
+    private final Map<String, OverlapJob> overlapJobs = new ConcurrentHashMap<>();
+    private volatile OverlapJob overlapRunning;
+    private static final File OVERLAP_FILE = new File("output/sample_overlap.json");
+
+    private static synchronized Map<String, Object> overlapStore() {
+        if (!OVERLAP_FILE.isFile()) return new LinkedHashMap<>();
+        try { return MiniJson.asObject(MiniJson.parse(new String(Files.readAllBytes(OVERLAP_FILE.toPath()), "UTF-8"))); }
+        catch (Exception e) { return new LinkedHashMap<>(); }
+    }
+
+    private static synchronized void overlapSave(String key, Map<String, Object> row) throws IOException {
+        Map<String, Object> s = overlapStore();
+        s.put(key, row);
+        OVERLAP_FILE.getParentFile().mkdirs();
+        File tmp = new File(OVERLAP_FILE.getPath() + ".tmp");
+        Files.write(tmp.toPath(), MiniJson.encode(s).getBytes("UTF-8"));
+        Files.move(tmp.toPath(), OVERLAP_FILE.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static String overlapKey(String a, String b) { return a.compareTo(b) < 0 ? a + "|" + b : b + "|" + a; }
+
+    /** Projects with summary statistics: id -> config (results-only example projects have none). */
+    private static Map<String, Config> overlapDatasets() {
+        Map<String, Config> out = new TreeMap<>();
+        File[] dirs = new File("projects").listFiles(File::isDirectory);
+        if (dirs == null) return out;
+        for (File d : dirs) {
+            if (!new File(d, "config.properties").isFile() || isResultsOnly(d.getName())) continue;
+            try {
+                Config c = Config.loadFromProject(d.getAbsolutePath());
+                if (c.gwasFile != null && !c.gwasFile.isEmpty()) out.put(d.getName(), c);
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    // GET  /api/sample-overlap            -> {"flag", "datasets":[{id, disease}], "pairs":[{a, b, r, shared, null_snps, flagged, date, current}]}
+    // GET  /api/sample-overlap?job=<id>   -> {"state", "error", "done", "total", "log"}
+    // POST /api/sample-overlap {"ids":[...], "scope":"within"|"all", "focus":"<id>"} -> {"job", "pairs"}
+    //   within: pairs of the same disease; all: every pair; focus: only the pairs of that dataset with the others
+    private void sampleOverlapEndpoint(HttpExchange ex) throws IOException {
+        cors(ex); if (preflight(ex)) return;
+        if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            String jid = queryParam(ex, "job");
+            if (jid != null) {
+                OverlapJob j = overlapJobs.get(jid);
+                if (j == null) { respond(ex, 404, "application/json", "{\"error\":\"No such job\"}".getBytes("UTF-8")); return; }
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("state", j.state); m.put("error", j.error); m.put("done", j.done); m.put("total", j.total);
+                synchronized (j.log) { m.put("log", new ArrayList<Object>(j.log.subList(Math.max(0, j.log.size() - 5), j.log.size()))); }
+                respond(ex, 200, "application/json", MiniJson.encode(m).getBytes("UTF-8"));
+                return;
+            }
+            Map<String, Config> ds = overlapDatasets();
+            List<Object> dl = new ArrayList<>();
+            Map<String, String> stamps = new HashMap<>();
+            for (Map.Entry<String, Config> e : ds.entrySet()) {
+                Map<String, Object> d = new LinkedHashMap<>();
+                d.put("id", e.getKey());
+                d.put("disease", GeneConstellationBuilder.diseaseGroupOf(e.getKey(), e.getValue().diseaseName));
+                dl.add(d);
+                stamps.put(e.getKey(), Integer.toHexString(SampleOverlap.stamp(e.getValue()).hashCode()));
+            }
+            List<Object> pl = new ArrayList<>();
+            for (Map.Entry<String, Object> e : overlapStore().entrySet()) {
+                Map<String, Object> r = MiniJson.asObject(e.getValue());
+                String a = String.valueOf(r.get("a")), b = String.valueOf(r.get("b"));
+                if (!ds.containsKey(a) || !ds.containsKey(b)) continue;
+                Map<String, Object> x = new LinkedHashMap<>(r);
+                x.put("current", stamps.get(a).equals(r.get("stamp_a")) && stamps.get(b).equals(r.get("stamp_b")));
+                x.remove("stamp_a"); x.remove("stamp_b");
+                pl.add(x);
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("flag", SampleOverlap.FLAG); m.put("null_z", SampleOverlap.NULL_Z);
+            m.put("datasets", dl); m.put("pairs", pl);
+            OverlapJob run = overlapRunning;
+            if (run != null && "running".equals(run.state))
+                for (Map.Entry<String, OverlapJob> e : overlapJobs.entrySet()) if (e.getValue() == run) m.put("running_job", e.getKey());
+            respond(ex, 200, "application/json", MiniJson.encode(m).getBytes("UTF-8"));
+            return;
+        }
+        Map<String, Object> body;
+        try { body = MiniJson.asObject(MiniJson.parse(new String(readAll(ex.getRequestBody()), "UTF-8"))); }
+        catch (Exception e) { respond(ex, 400, "application/json", "{\"error\":\"Bad request\"}".getBytes("UTF-8")); return; }
+        Map<String, Config> ds = overlapDatasets();
+        List<String> ids = new ArrayList<>();
+        for (Object o : MiniJson.asArray(body.get("ids"))) if (ds.containsKey(String.valueOf(o)) && !ids.contains(String.valueOf(o))) ids.add(String.valueOf(o));
+        String scope = MiniJson.getStr(body, "scope", "within"), focus = MiniJson.getStr(body, "focus", "");
+        if (!focus.isEmpty() && !ids.contains(focus)) {
+            if (!ds.containsKey(focus)) { respond(ex, 400, "application/json", "{\"error\":\"Unknown dataset\"}".getBytes("UTF-8")); return; }
+            ids.add(0, focus);
+        }
+        List<String[]> pairs = new ArrayList<>();
+        for (int i = 0; i < ids.size(); i++)
+            for (int j = i + 1; j < ids.size(); j++) {
+                String a = ids.get(i), b = ids.get(j);
+                if (!focus.isEmpty() && !a.equals(focus) && !b.equals(focus)) continue;
+                if ("within".equals(scope) && !GeneConstellationBuilder.diseaseGroupOf(a, ds.get(a).diseaseName)
+                        .equals(GeneConstellationBuilder.diseaseGroupOf(b, ds.get(b).diseaseName))) continue;
+                pairs.add(new String[]{a, b});
+            }
+        if (pairs.isEmpty()) { respond(ex, 400, "application/json", "{\"error\":\"No pair of datasets to test: choose at least two (of the same disease for a within-disease test)\"}".getBytes("UTF-8")); return; }
+        synchronized (this) {
+            OverlapJob cur = overlapRunning;
+            if (cur != null && "running".equals(cur.state)) { respond(ex, 409, "application/json", "{\"error\":\"A sample-overlap test is already running\"}".getBytes("UTF-8")); return; }
+            OverlapJob job = new OverlapJob();
+            job.total = pairs.size();
+            String jid = UUID.randomUUID().toString();
+            overlapJobs.put(jid, job);
+            overlapRunning = job;
+            new Thread(() -> runOverlapJob(job, pairs, ds), "sample-overlap").start();
+            respond(ex, 200, "application/json", ("{\"job\":\"" + jid + "\",\"pairs\":" + pairs.size() + "}").getBytes("UTF-8"));
+        }
+    }
+
+    private void runOverlapJob(OverlapJob job, List<String[]> pairs, Map<String, Config> ds) {
+        Map<String, SampleOverlap.Profile> prof = new HashMap<>();
+        Map<String, Integer> left = new HashMap<>();   // pairs still to do per dataset: a profile is dropped after its last one
+        for (String[] p : pairs) for (String id : p) left.merge(id, 1, Integer::sum);
+        try {
+            for (String[] p : pairs) {
+                for (String id : p)
+                    if (!prof.containsKey(id)) prof.put(id, SampleOverlap.profile(new File("projects", id), ds.get(id), job.log::add));
+                SampleOverlap.Pair r = SampleOverlap.pair(prof.get(p[0]), prof.get(p[1]));
+                Map<String, Object> row = new LinkedHashMap<>();
+                String[] ab = p[0].compareTo(p[1]) < 0 ? p : new String[]{p[1], p[0]};
+                row.put("a", ab[0]); row.put("b", ab[1]);
+                row.put("r", Double.isNaN(r.r) ? null : Math.round(r.r * 10000) / 10000.0);
+                row.put("shared", r.shared); row.put("null_snps", r.nullSnps); row.put("flagged", r.flagged());
+                row.put("date", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date()));
+                row.put("stamp_a", Integer.toHexString(prof.get(ab[0]).stamp.hashCode()));
+                row.put("stamp_b", Integer.toHexString(prof.get(ab[1]).stamp.hashCode()));
+                overlapSave(overlapKey(ab[0], ab[1]), row);
+                for (String id : p) if (left.merge(id, -1, Integer::sum) == 0) prof.remove(id);
+                job.done++;
+                job.log.add(ab[0] + " / " + ab[1] + ": " + (Double.isNaN(r.r) ? "too few shared null SNPs" : String.format(Locale.ROOT, "r = %.3f", r.r)));
+            }
+            job.state = "done";
+        } catch (Exception e) {
+            job.error = e.getMessage();
+            job.state = "error";
+        }
+    }
+
+    static final class MetaJob {
+        volatile String state = "running", error, projectId;
+        final List<String> log = Collections.synchronizedList(new ArrayList<>());
+        volatile Map<String, Object> report;
+    }
+    private final Map<String, MetaJob> metaJobs = new ConcurrentHashMap<>();
+
+    // POST /api/meta-analysis — {"ids":[...], "method":"ivw|samplesize|mrmega", "gc":false, "pcs":-1, "name":"...",
+    //   "allow_overlap":false} -> {"job"}; the result is a new project (not yet processed)
+    // GET  /api/meta-analysis?job=<id> -> {state, log, project_id, error, report}
+    private void metaAnalysisEndpoint(HttpExchange ex) throws IOException {
+        cors(ex); if (preflight(ex)) return;
+        if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            MetaJob j = metaJobs.get(String.valueOf(queryParam(ex, "job")));
+            if (j == null) { respond(ex, 404, "application/json", "{\"error\":\"No such job\"}".getBytes("UTF-8")); return; }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("state", j.state); m.put("error", j.error); m.put("project_id", j.projectId);
+            synchronized (j.log) { m.put("log", new ArrayList<Object>(j.log)); }
+            m.put("report", j.report);
+            respond(ex, 200, "application/json", MiniJson.encode(m).getBytes("UTF-8"));
+            return;
+        }
+        Map<String, Object> body;
+        try { body = MiniJson.asObject(MiniJson.parse(new String(readAll(ex.getRequestBody()), "UTF-8"))); }
+        catch (Exception e) { respond(ex, 400, "application/json", "{\"error\":\"Bad request\"}".getBytes("UTF-8")); return; }
+        List<String> ids = new ArrayList<>();
+        for (Object o : MiniJson.asArray(body.get("ids"))) ids.add(String.valueOf(o));
+        MetaAnalysis.Options opt = new MetaAnalysis.Options();
+        opt.method = MiniJson.getStr(body, "method", "ivw");
+        if (!Arrays.asList("ivw", "samplesize", "mrmega").contains(opt.method)) opt.method = "ivw";
+        opt.gc = Boolean.TRUE.equals(body.get("gc"));
+        if (body.get("pcs") instanceof Number) opt.pcs = ((Number) body.get("pcs")).intValue();
+        boolean allowOverlap = Boolean.TRUE.equals(body.get("allow_overlap"));
+        List<MetaAnalysis.Input> inputs = new ArrayList<>();
+        for (String id : ids) {
+            File d = new File("projects", id);
+            if (!id.matches("[A-Za-z0-9._-]+") || !new File(d, "config.properties").isFile() || isResultsOnly(id)) {
+                respond(ex, 400, "application/json", ("{\"error\":\"" + escJ(id) + " has no summary statistics to combine\"}").getBytes("UTF-8")); return;
+            }
+            try { inputs.add(new MetaAnalysis.Input(id, Config.loadFromProject(d.getAbsolutePath()))); }
+            catch (Exception e) { respond(ex, 400, "application/json", ("{\"error\":\"" + escJ(e.getMessage()) + "\"}").getBytes("UTF-8")); return; }
+        }
+        if (inputs.size() < 2) { respond(ex, 400, "application/json", "{\"error\":\"Choose at least two datasets\"}".getBytes("UTF-8")); return; }
+        String name = MiniJson.getStr(body, "name", "").trim().replaceAll("[^A-Za-z0-9._-]+", "-");
+        if (name.isEmpty()) name = "meta-" + opt.method + "-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmm").format(new Date());
+        File dir = new File("projects", name);
+        if (dir.exists()) { respond(ex, 409, "application/json", ("{\"error\":\"A project named " + escJ(name) + " already exists\"}").getBytes("UTF-8")); return; }
+        String jobId = UUID.randomUUID().toString();
+        MetaJob job = new MetaJob();
+        metaJobs.put(jobId, job);
+        final String pname = name;
+        new Thread(() -> runMetaJob(job, inputs, opt, dir, pname, allowOverlap), "meta-analysis").start();
+        respond(ex, 200, "application/json", ("{\"job\":\"" + jobId + "\",\"project_id\":\"" + escJ(name) + "\"}").getBytes("UTF-8"));
+    }
+
+    private void runMetaJob(MetaJob job, List<MetaAnalysis.Input> inputs, MetaAnalysis.Options opt, File dir, String name, boolean allowOverlap) {
+        try {
+            dir.mkdirs();
+            File out = new File(dir, "meta_gwas.tsv.gz");
+            MetaAnalysis.Result r = MetaAnalysis.run(inputs, opt, out, new File(dir, "tmp_meta"), job.log::add);
+            Map<String, Object> rep = new LinkedHashMap<>();
+            rep.put("method", r.method); rep.put("datasets", r.ids); rep.put("build", r.build); rep.put("lifted", r.lifted);
+            rep.put("gc", opt.gc); rep.put("variants", r.nVariants); rep.put("written", r.nWritten);
+            List<Object> lam = new ArrayList<>(); if (r.lambda != null) for (double v : r.lambda) lam.add(v);
+            rep.put("lambda", lam);
+            List<Object> corr = new ArrayList<>();
+            if (r.nullZCorr != null) for (double[] row : r.nullZCorr) { List<Object> x = new ArrayList<>(); for (double v : row) x.add(Double.isNaN(v) ? null : v); corr.add(x); }
+            rep.put("null_z_correlation", corr);
+            rep.put("overlapping", r.overlapping);
+            if (r.axes != null) {
+                List<Object> ax = new ArrayList<>(); for (double[] row : r.axes) { List<Object> x = new ArrayList<>(); for (double v : row) x.add(v); ax.add(x); }
+                rep.put("axes", ax); rep.put("pcs", r.pcs); rep.put("distance_variants", r.nDistanceVariants);
+            }
+            job.report = rep;
+            if (!r.ok) throw new IOException(r.error);
+            if (!r.overlapping.isEmpty() && !allowOverlap)
+                throw new IOException("These datasets appear to share samples, which a fixed-effect meta-analysis would count twice: "
+                    + String.join("; ", r.overlapping) + ". Leave one of each pair out, or confirm to run anyway.");
+            // the new project: the first dataset's settings, the meta-analysis file and its columns
+            Config c = Config.loadFromProject(new File("projects", inputs.get(0).id).getAbsolutePath());
+            c.gwasFile = out.getAbsolutePath();
+            c.colChr = "chrom"; c.colPos = "pos"; c.colPvalue = "p"; c.colEa = "ea"; c.colNea = "nea"; c.colRsid = "rsid"; c.colVarid = "";
+            c.colBeta = "beta"; c.colSe = "se"; c.colOr = ""; c.colN = "n"; c.colMaf = "eaf"; c.colInfo = "";
+            c.effectType = "beta";
+            c.genomeBuild = r.build;
+            long n = 0, cases = 0, controls = 0;
+            for (MetaAnalysis.Input in : inputs) { n += in.cfg.sampleN; cases += in.cfg.nCases; controls += in.cfg.nControls; }
+            c.sampleN = (int) Math.min(Integer.MAX_VALUE, n); c.nCases = (int) cases; c.nControls = (int) controls;
+            c.nEffective = 0; c.sampleSizeConfirmed = ""; c.lociFile = "";
+            c.diseaseName = MetaAnalysis.sharedDisease(inputs);   // its disease when all inputs share one: tracks, grouping
+            c.writeProperties(new File(dir, "config.properties").getAbsolutePath());
+            Files.write(new File(dir, "meta_report.json").toPath(), MiniJson.encode(rep).getBytes("UTF-8"));
+            ProjectMetadata pm = new ProjectMetadata();
+            pm.id = name; pm.name = name;
+            pm.description = (r.method.equals("mrmega") ? "MR-MEGA" : r.method.equals("samplesize") ? "Sample-size weighted (METAL scheme)" : "Inverse-variance (METAL scheme)")
+                + " meta-analysis of " + String.join(", ", r.ids);
+            pm.save(dir.getAbsolutePath());
+            job.projectId = name;
+            job.state = "done";
+        } catch (Exception e) {
+            job.error = e.getMessage();
+            job.state = "error";
+            try { MetaAnalysis.deleteTree(dir); } catch (IOException ignored) {}
+        }
+    }
+
+    // GET /api/gene-constraint?genes=A,B,... — gnomAD v4.1 pLI, LOEUF and missense Z of the given genes (symbols or Ensembl ids)
+    private void geneConstraintEndpoint(HttpExchange ex) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GeneConstraint.available());
+        out.put("source", GeneConstraint.SOURCE);
+        Map<String, Object> genes = new LinkedHashMap<>();
+        String q = queryParam(ex, "genes");
+        if (q != null) for (String g : q.split(",")) {
+            if (g.trim().isEmpty() || genes.size() >= 2000) continue;
+            double[] v = GeneConstraint.get(g);
+            if (v == null) continue;
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("pLI", Double.isNaN(v[0]) ? null : v[0]); e.put("LOEUF", Double.isNaN(v[1]) ? null : v[1]);
+            e.put("mis_z", Double.isNaN(v[2]) ? null : v[2]);
+            genes.put(g.trim(), e);
+        }
+        out.put("genes", genes);
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    // GET /api/gnomad/af?build=&chr=&pos=&ea=&nea= — gnomAD frequency of one SNP's effect allele, from the offline pack
+    private void gnomadAfEndpoint(HttpExchange ex) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GnomadAf.available());
+        out.put("release", GnomadAf.RELEASE);
+        try {
+            String chr = queryParam(ex, "chr"), pos = queryParam(ex, "pos"), ea = queryParam(ex, "ea"), nea = queryParam(ex, "nea");
+            if (GnomadAf.available() && chr != null && pos != null && ea != null && nea != null) {
+                Map<String, Object> r = GnomadAf.lookup(queryParam(ex, "build"), chr, (long) Double.parseDouble(pos), ea, nea);
+                out.put("found", r != null);
+                if (r != null) out.putAll(r);
+            }
+        } catch (Exception e) {
+            out.put("error", e.getMessage());
+        }
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    // GET /api/project/{id}/gnomad-af?chr=&pos=&ea=&nea= — one SNP's gnomAD frequency in the project's build, plus
+    // the gnomAD population matching the project's ancestry
+    private void projectGnomadAf(HttpExchange ex, String projectDir) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GnomadAf.available());
+        try {
+            Config cfg = Config.loadFromProject(projectDir);
+            String pop = GnomadAf.popFor(cfg.ancestry);
+            out.put("pop", pop == null ? "nfe" : pop);
+            String chr = queryParam(ex, "chr"), pos = queryParam(ex, "pos"), ea = queryParam(ex, "ea"), nea = queryParam(ex, "nea");
+            if (GnomadAf.available() && chr != null && pos != null && ea != null && nea != null) {
+                Map<String, Object> r = GnomadAf.lookup(cfg.genomeBuild, chr, (long) Double.parseDouble(pos), ea, nea);
+                out.put("found", r != null);
+                if (r != null) out.putAll(r);
+            }
+        } catch (Exception e) {
+            out.put("error", e.getMessage());
+        }
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    /** A results-only project has no GWAS file, so a check can only show the result saved in the pack: sends it on a GET,
+     *  otherwise the results-only refusal. Returns false for other projects, which compute as usual. */
+    private boolean servedSavedResult(HttpExchange ex, String projectId, File saved) throws IOException {
+        if (!isResultsOnly(projectId)) return false;
+        if (saved.isFile() && "GET".equalsIgnoreCase(ex.getRequestMethod()))
+            respond(ex, 200, "application/json", Files.readAllBytes(saved.toPath()));
+        else resultsOnlyRefusal(ex);
+        return true;
+    }
+
+    // GET /api/project/{id}/gnomad-check?pop= — the dataset's allele frequencies against gnomAD (cached per GWAS file and population)
+    private void projectGnomadCheck(HttpExchange ex, String projectId, String projectDir) throws IOException {
+        Config cfg;
+        try { cfg = Config.loadFromProject(projectDir); }
+        catch (Exception e) { respond(ex, 404, "application/json", ("{\"error\":\"" + escJ(e.getMessage()) + "\"}").getBytes("UTF-8")); return; }
+        String pop = queryParam(ex, "pop");
+        if (pop != null && !Arrays.asList(GnomadAf.POPS).contains(pop)) pop = null;
+        File cacheFile = new File(projectDir, "data/gnomad_check" + (pop == null ? "" : "_" + pop) + ".json");
+        if (servedSavedResult(ex, projectId, cacheFile)) return;
+        String key;
+        try { key = ContentHasher.hashFile(new File(cfg.gwasFile)) + "|" + cfg.colMaf + "|" + cfg.ancestry + "|" + GnomadAf.file().length(); }
+        catch (IOException e) { respond(ex, 400, "application/json", ("{\"error\":\"GWAS file not found\"}").getBytes("UTF-8")); return; }
+        if (cacheFile.isFile()) {
+            String cached = new String(Files.readAllBytes(cacheFile.toPath()), "UTF-8");
+            if (key.equals(extractStr(cached, "cache_key"))) { respond(ex, 200, "application/json", cached.getBytes("UTF-8")); return; }
+        }
+        GnomadAf.Check r = GnomadAf.check(cfg, pop);
+        String json = r.toJson();
+        json = json.substring(0, json.length() - 1) + ",\"cache_key\":\"" + escJ(key) + "\"}";
+        if (r.ok) {
+            new File(projectDir, "data").mkdirs();
+            Files.write(cacheFile.toPath(), json.getBytes("UTF-8"));
+        }
+        respond(ex, r.ok ? 200 : 400, "application/json", json.getBytes("UTF-8"));
+    }
+
     private void projectQc(HttpExchange ex, String projectId, String projectDir) throws IOException {
         Config cfg;
         try {
@@ -1135,6 +1495,7 @@ public class LocalServer {
         }
 
         File cacheFile = new File(projectDir, "data/qc.json");
+        if (servedSavedResult(ex, projectId, cacheFile)) return;
         String gwasHash;
         try { gwasHash = ContentHasher.hashFile(new File(cfg.gwasFile)); }
         catch (IOException e) {
@@ -1149,7 +1510,7 @@ public class LocalServer {
                 // "n_snps_scanned" was added when distance-based pruning was introduced; a cache
                 // written before that fix has the same gwas_hash (the GWAS file didn't change) but
                 // holds an unpruned lambda_GC — without this check it would be served forever.
-                boolean cacheIsCurrentFormat = cached.contains("\"n_snps_scanned\"");
+                boolean cacheIsCurrentFormat = cached.contains("\"n_snps_scanned\"") && cached.contains("\"qq\"");
                 if (cacheIsCurrentFormat && gwasHash.equals(extractStr(cached, "gwas_hash"))) {
                     if (ldscIntercept == null) {
                         respond(ex, 200, "application/json", cached.getBytes("UTF-8"));
@@ -1163,6 +1524,9 @@ public class LocalServer {
                     r.meanChi2 = parseDoubleOr(extractStr(cached, "mean_chi2"), Double.NaN);
                     r.lambdaGC = parseDoubleOr(extractStr(cached, "lambda_gc"), Double.NaN);
                     r.lambdaFlagged = "true".equals(extractStr(cached, "lambda_flagged"));
+                    r.lambdaAll = parseDoubleOr(extractStr(cached, "lambda_all"), Double.NaN);
+                    int q0 = cached.indexOf("\"qq\":{"), q1 = q0 < 0 ? -1 : cached.indexOf('}', q0);
+                    if (q1 > 0) r.qq = cached.substring(q0 + 5, q1 + 1);
                 }
             } catch (Exception ignored) {}
         }
@@ -1245,7 +1609,8 @@ public class LocalServer {
         String locusJson = new String(Files.readAllBytes(locusFile.toPath()), "UTF-8");
         int topSnpIdx = locusJson.indexOf("\"top_snp\":");
         String rsid = topSnpIdx >= 0 ? extractNestedStr(locusJson, topSnpIdx, "id") : null;
-        if (rsid == null || rsid.isEmpty() || !rsid.startsWith("rs")) {
+        boolean fromPack = OpenTargetsL2GClient.packAvailable();
+        if (!fromPack && (rsid == null || rsid.isEmpty() || !rsid.startsWith("rs"))) {
             respond(ex, 200, "application/json",
                 "{\"ok\":false,\"error\":\"Locus has no rsID-form top SNP to look up\"}".getBytes());
             return;
@@ -1254,15 +1619,27 @@ public class LocalServer {
         OpenTargetsL2GClient client = new OpenTargetsL2GClient(projectDir);
         OpenTargetsL2GClient.Result r;
         try {
-            r = client.lookup(rsid);
-        } catch (IOException | InterruptedException e) {
+            if (fromPack) {
+                // the downloaded release, by the top SNP's position (lifted to GRCh38 for GRCh37 projects): no network
+                Map<String, Object> top = MiniJson.asObject(MiniJson.asObject(MiniJson.parse(locusJson)).get("top_snp"));
+                String chr = String.valueOf(top.get("chr"));
+                long pos = ((Number) top.get("pos")).longValue();
+                String build = Config.loadFromProject(projectDir).genomeBuild;
+                long p38 = GenomeLiftover.isGrch38(build) ? pos : GenomeLiftover.position("GRCh37", "GRCh38", chr.replace("chr", ""), pos);
+                r = client.lookupPack(chr, p38, rsid);
+            } else {
+                r = client.lookup(rsid);
+            }
+        } catch (Exception e) {
             respond(ex, 502, "application/json",
                 ("{\"ok\":false,\"error\":\"Open Targets lookup failed: " + escJ(e.getMessage()) + "\"}").getBytes());
             return;
         }
 
         StringBuilder json = new StringBuilder();
-        json.append("{\"ok\":true,\"rsid\":\"").append(escJ(r.rsid)).append('"');
+        json.append("{\"ok\":true,\"rsid\":\"").append(escJ(r.rsid == null ? "" : r.rsid)).append('"');
+        json.append(",\"source\":\"").append(fromPack ? "Open Targets Platform " + OpenTargetsL2GClient.PACK_RELEASE
+            + " (downloaded release)" : "Open Targets Platform (live API)").append('"');
         json.append(",\"variant_id\":").append(r.variantId == null ? "null" : "\"" + escJ(r.variantId) + "\"");
         json.append(",\"credible_set_count\":").append(r.credibleSetCount);
         json.append(",\"genes\":[");
@@ -2642,7 +3019,7 @@ public class LocalServer {
         List<Gene> genes = gff == null ? Collections.emptyList() : gff.overlapping(chr, Math.max(0, locus.start - 1_000_000), locus.end + 1_000_000);
         String eid = eidFor(projectId);
         RegulatoryPeakIndex peaks = RegulatoryPeakIndex.instance(cfg.genomeBuild);
-        File ldDir = RefBuild.ldscDir(cfg.genomeBuild);
+        File ldDir = RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry);
         File cadd = RefBuild.cadd(cfg.genomeBuild);   // CADD v1.6 prescored SNVs of the project's build (tabix); optional
         long lo = Long.MAX_VALUE, hi = 0;
         for (String[] s : snps) { long p = Long.parseLong(s[1]); lo = Math.min(lo, p); hi = Math.max(hi, p); }
@@ -2903,7 +3280,7 @@ public class LocalServer {
         ldscStatus.put(projectId, "starting");
         Thread t = new Thread(() -> {
             try {
-                GenomeHeritability.run(cfg, RefBuild.ldscDir(cfg.genomeBuild), (phase, step) -> ldscStatus.put(projectId, phase));
+                GenomeHeritability.run(cfg, RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry), (phase, step) -> ldscStatus.put(projectId, phase));
                 ldscStatus.put(projectId, "done");
                 Files.deleteIfExists(ldscErrorFile(cfg).toPath());
             } catch (Exception e) {
@@ -2942,7 +3319,7 @@ public class LocalServer {
             return;
         }
         try {
-            respond(ex, 200, "application/json", SampleSizeCheck.run(cfg, RefBuild.ldscDir(cfg.genomeBuild)).getBytes("UTF-8"));
+            respond(ex, 200, "application/json", SampleSizeCheck.run(cfg, RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry)).getBytes("UTF-8"));
         } catch (Exception e) {
             respond(ex, 422, "application/json", ("{\"error\":\"" + escJ(String.valueOf(e.getMessage())) + "\"}").getBytes("UTF-8"));
         }
@@ -3491,6 +3868,22 @@ public class LocalServer {
         return out;
     }
 
+    /**
+     * Joint fine-mapping uses one LD panel for every dataset: a dataset whose ancestry differs from the run's panel
+     * population (an East Asian GWAS in a run on the EUR panel) is left out. Unknown ancestry or panel: kept.
+     */
+    private boolean mvsusieAncestryOk(MultiLocusResult result, String pid) {
+        GlobalConfig.RefPanel panel = GlobalConfig.load().findPanel(result.refPanelId);
+        String pop = panel == null ? "" : SerpentPlotBuilder.normalizeAncestry(panel.population);
+        if (pop.isEmpty()) return true;
+        for (MultiLocusResult.DatasetInfo di : result.datasets)
+            if (di.id.equals(pid)) {
+                String a = SerpentPlotBuilder.normalizeAncestry(di.ancestry);
+                return a.isEmpty() || a.equals(pop);
+            }
+        return true;
+    }
+
     /** Datasets genome-wide significant at an aligned locus, by disease group (the Serpent Plot's grouping). */
     private Map<String, List<String>> significantByDisease(MultiLocusResult result, MultiLocusResult.LocusRow row) {
         Map<String, List<String>> out = new TreeMap<>();
@@ -3558,6 +3951,9 @@ public class LocalServer {
                 if (st == null || st.nP5e8 <= 0) continue;
                 String pid = e.getKey();
                 if (!readable.contains(pid)) continue;
+                if (!mvsusieAncestryOk(result, pid)) {
+                    excluded.add(new String[]{pid, "ancestry differs from the reference panel (joint fine-mapping uses one LD panel)"}); continue;
+                }
                 ProjectState ps = ensureProjectState(pid, new File("projects", pid).getAbsolutePath());
                 if (ps == null || ps.loci == null) { excluded.add(new String[]{pid, "project not available"}); continue; }
                 // a dataset on the other build (lifted for this run) is matched in its own coordinates
@@ -3991,6 +4387,8 @@ public class LocalServer {
         for (MultiLocusResult.LocusRow row : result.loci) {
             if (row.mhc) continue; // MHC window: no joint fine-mapping
             Map<String, List<String>> byDis = significantByDisease(result, row);
+            for (List<String> l : byDis.values()) l.removeIf(pid -> !mvsusieAncestryOk(result, pid));
+            byDis.values().removeIf(List::isEmpty);
             if (mode.equals("within")) {
                 for (Map.Entry<String, List<String>> e : byDis.entrySet())
                     if (e.getValue().size() >= 2) units.add(new Object[]{row, e.getKey()});

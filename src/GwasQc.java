@@ -32,6 +32,10 @@ public class GwasQc {
         public double meanChi2;
         public double lambdaGC;
         public boolean lambdaFlagged;
+        /** lambda_GC over every SNP (no pruning): the value printed on the QQ plot, as in other tools. */
+        public double lambdaAll;
+        /** QQ plot points and 95% band as a JSON object (see qqJson), or null. */
+        public String qq;
 
         public String toJson() {
             StringBuilder sb = new StringBuilder("{");
@@ -43,6 +47,7 @@ public class GwasQc {
             sb.append(",\"mean_chi2\":").append(meanChi2);
             sb.append(",\"lambda_gc\":").append(lambdaGC);
             sb.append(",\"lambda_flagged\":").append(lambdaFlagged);
+            if (qq != null) sb.append(",\"lambda_all\":").append(lambdaAll).append(",\"qq\":").append(qq);
             sb.append('}');
             return sb.toString();
         }
@@ -50,17 +55,21 @@ public class GwasQc {
         private static String esc(String s) { return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\""); }
     }
 
-    private static class SnpRec {
-        String chr; long pos; double chi2;
-        SnpRec(String chr, long pos, double chi2) { this.chr = chr; this.pos = pos; this.chi2 = chi2; }
-    }
+    // Per-SNP values are kept in primitive arrays: files hold up to ~55M SNPs, and one object per SNP ran out
+    // of a 5 GB heap. For pruning, each SNP gets one sortable key: chromosome (6 bits) | position (30) | index (27).
+    private static final int MAX_SNPS = 1 << 27;
+    private static final int MAX_CHROMS = 63;
+    private static final long MAX_POS = 1L << 30;
 
     public static Result compute(Config config) {
         Result r = new Result();
         File f = new File(config.gwasFile);
         if (!f.isFile()) { r.error = "GWAS file not found: " + config.gwasFile; return r; }
 
-        List<SnpRec> recs = new ArrayList<>();
+        double[] chi2 = new double[1 << 20];
+        float[] mlp = new float[1 << 20];
+        long[] keys = null;
+        int n = 0;
         try (BufferedReader br = gwasio.GwasFiles.open(f)) {
             String headerLine = br.readLine();
             if (headerLine == null) { r.error = "Empty GWAS file"; return r; }
@@ -73,6 +82,8 @@ public class GwasQc {
             // to computing over every SNP (matches this method's pre-pruning behavior) rather than
             // failing the whole QC check.
             boolean canPrune = iChr >= 0 && iPos >= 0;
+            if (canPrune) keys = new long[chi2.length];
+            Map<String, Integer> chrIds = new HashMap<>();
 
             String line;
             while ((line = br.readLine()) != null) {
@@ -82,38 +93,58 @@ public class GwasQc {
                 double p;
                 try { p = Double.parseDouble(row[iPval].trim()); } catch (NumberFormatException e) { continue; }
                 if (!(p > 0 && p < 1)) continue;
-                double z = StatsUtil.qnorm(1.0 - p / 2.0);
+                // the lower tail keeps P < 2.2e-16 finite (1 - p/2 rounds to 1 there and the SNP was lost)
+                double z = -StatsUtil.qnorm(p / 2.0);
                 if (!Double.isFinite(z)) continue;
-                double chi2 = z * z;
-
-                String chr = ".";
-                long pos = 0;
+                long key = 0;
                 if (canPrune) {
                     if (iChr >= row.length || iPos >= row.length) continue;
+                    long pos;
                     try { pos = Long.parseLong(row[iPos].trim()); } catch (NumberFormatException e) { continue; }
-                    chr = MultiLocusScanner.normalizeChr(row[iChr].trim());
+                    String chr = MultiLocusScanner.normalizeChr(row[iChr].trim());
+                    Integer id = chrIds.get(chr);
+                    if (id == null && chrIds.size() < MAX_CHROMS) { id = chrIds.size(); chrIds.put(chr, id); }
+                    // beyond 63 chromosome names or an out-of-range position: kept without pruning (negative key)
+                    key = (id == null || pos < 0 || pos >= MAX_POS) ? -1L - n : ((long) id << 57) | (pos << 27) | n;
                 }
-                recs.add(new SnpRec(chr, pos, chi2));
+                if (n == MAX_SNPS) { r.error = "More than " + MAX_SNPS + " SNPs: too many for the QC check"; return r; }
+                if (n == chi2.length) {
+                    int cap = (int) Math.min(MAX_SNPS, chi2.length * 2L);
+                    chi2 = Arrays.copyOf(chi2, cap);
+                    mlp = Arrays.copyOf(mlp, cap);
+                    if (keys != null) keys = Arrays.copyOf(keys, cap);
+                }
+                chi2[n] = z * z;
+                mlp[n] = (float) -Math.log10(p);
+                if (keys != null) keys[n] = key;
+                n++;
             }
         } catch (IOException e) {
             r.error = "Failed to read GWAS file: " + e.getMessage();
             return r;
         }
 
-        if (recs.isEmpty()) { r.error = "No usable p-values found"; return r; }
-        r.nSnpsScanned = recs.size();
+        if (n == 0) { r.error = "No usable p-values found"; return r; }
+        r.nSnpsScanned = n;
+        double[] kept = keys == null ? Arrays.copyOf(chi2, n) : prune(keys, n, chi2);
+        keys = null;
 
-        List<Double> chi2s = prune(recs);
+        Arrays.sort(chi2, 0, n);
+        r.lambdaAll = (n % 2 == 1 ? chi2[n / 2] : (chi2[n / 2 - 1] + chi2[n / 2]) / 2.0) / MEDIAN_CHI2_DF1;
+        chi2 = null;
+        Arrays.sort(mlp, 0, n);
+        r.qq = qqFromSorted(mlp, n);
+        mlp = null;
 
-        Collections.sort(chi2s);
-        int n = chi2s.size();
-        double median = (n % 2 == 1) ? chi2s.get(n / 2) : (chi2s.get(n/2 - 1) + chi2s.get(n/2)) / 2.0;
+        Arrays.sort(kept);
+        int nk = kept.length;
+        double median = (nk % 2 == 1) ? kept[nk / 2] : (kept[nk / 2 - 1] + kept[nk / 2]) / 2.0;
         double sum = 0;
-        for (double c : chi2s) sum += c;
+        for (double c : kept) sum += c;
 
-        r.nSnps = n;
+        r.nSnps = nk;
         r.medianChi2 = median;
-        r.meanChi2 = sum / n;
+        r.meanChi2 = sum / nk;
         r.lambdaGC = median / MEDIAN_CHI2_DF1;
         r.lambdaFlagged = r.lambdaGC > LAMBDA_GC_FLAG;
         r.ok = true;
@@ -121,28 +152,80 @@ public class GwasQc {
     }
 
     /** Distance-based approximate independence pruning: sort each chromosome by position and keep
-     *  a SNP only if it is at least PRUNE_DISTANCE_BP past the last kept SNP on that chromosome. */
-    private static List<Double> prune(List<SnpRec> recs) {
-        Map<String, List<SnpRec>> byChr = new HashMap<>();
-        for (SnpRec s : recs) byChr.computeIfAbsent(s.chr, k -> new ArrayList<>()).add(s);
-
-        List<Double> kept = new ArrayList<>();
-        for (List<SnpRec> chrRecs : byChr.values()) {
-            if (chrRecs.get(0).chr.equals(".")) { // chr/pos unavailable — no pruning possible
-                for (SnpRec s : chrRecs) kept.add(s.chi2);
-                continue;
+     *  a SNP only if it is at least PRUNE_DISTANCE_BP past the last kept SNP on that chromosome.
+     *  Sorts keys (see compute) in place; SNPs with a negative key are kept unpruned. */
+    private static double[] prune(long[] keys, int n, double[] chi2) {
+        Arrays.sort(keys, 0, n);
+        double[] kept = new double[1024];
+        int nk = 0;
+        long lastChr = -1, lastKeptPos = 0;
+        for (int i = 0; i < n; i++) {
+            long k = keys[i];
+            int idx;
+            if (k < 0) {
+                idx = (int) (-1L - k);
+            } else {
+                long chr = k >>> 57, pos = (k >>> 27) & (MAX_POS - 1);
+                if (chr == lastChr && pos - lastKeptPos < PRUNE_DISTANCE_BP) continue;
+                lastChr = chr;
+                lastKeptPos = pos;
+                idx = (int) (k & (MAX_SNPS - 1));
             }
-            chrRecs.sort(Comparator.comparingLong(s -> s.pos));
-            long lastKeptPos = Long.MIN_VALUE / 2;
-            for (SnpRec s : chrRecs) {
-                if (s.pos - lastKeptPos >= PRUNE_DISTANCE_BP) {
-                    kept.add(s.chi2);
-                    lastKeptPos = s.pos;
-                }
-            }
+            if (nk == kept.length) kept = Arrays.copyOf(kept, nk * 2);
+            kept[nk++] = chi2[idx];
         }
-        return kept;
+        return Arrays.copyOf(kept, nk);
     }
+
+    /** QQ points: observed vs expected -log10 P over every SNP, reduced to the distinct points on a 0.01 grid
+     *  (a few thousand at most, the plot looks the same), plus the 95% band of the expected order statistics. */
+    static String qqJson(double[] mlp) {
+        float[] obs = new float[mlp.length];
+        for (int i = 0; i < obs.length; i++) obs[i] = (float) mlp[i];
+        Arrays.sort(obs);
+        return qqFromSorted(obs, obs.length);
+    }
+
+    /** qqJson over the first n values of obs, sorted ascending (-log10 P; rank from the top = n - i). */
+    private static String qqFromSorted(float[] obs, int n) {
+        StringBuilder x = new StringBuilder(), y = new StringBuilder();
+        long lastKey = Long.MIN_VALUE;
+        int kept = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            int rank = n - i; // 1 = smallest P
+            double e = -Math.log10((rank - 0.5) / n);
+            long key = Math.round(e * 100) * 1_000_000L + Math.round(obs[i] * 100);
+            if (key == lastKey) continue;
+            lastKey = key;
+            if (kept++ > 0) { x.append(','); y.append(','); }
+            x.append(r3(e)); y.append(r3(obs[i]));
+        }
+        // band: the k-th smallest of n uniform P values is Beta(k, n-k+1), close to Gamma(k, 1) / n for k << n;
+        // Gamma quantiles from chi-square (exact for k = 1, Wilson-Hilferty otherwise)
+        StringBuilder bx = new StringBuilder(), lo = new StringBuilder(), hi = new StringBuilder();
+        double top = Math.log10(n);
+        int steps = 60;
+        for (int s = 0; s <= steps; s++) {
+            int k = (int) Math.max(1, Math.round(Math.pow(10, top * s / steps)));
+            if (k > n) k = n;
+            double e = -Math.log10((k - 0.5) / n);
+            double qLo = gammaQuantile(k, 0.025) / n, qHi = gammaQuantile(k, 0.975) / n;
+            if (s > 0) { bx.append(','); lo.append(','); hi.append(','); }
+            bx.append(r3(e)); lo.append(r3(-Math.log10(Math.min(1, qHi)))); hi.append(r3(-Math.log10(Math.max(1e-300, qLo))));
+        }
+        return "{\"n\":" + n + ",\"exp\":[" + x + "],\"obs\":[" + y + "],\"band_exp\":[" + bx + "],\"band_lo\":[" + lo
+                + "],\"band_hi\":[" + hi + "]}";
+    }
+
+    /** Quantile of Gamma(k, 1) = chi-square(2k) / 2. */
+    static double gammaQuantile(int k, double q) {
+        if (k == 1) return -Math.log(1 - q);
+        double df = 2.0 * k, z = StatsUtil.qnorm(q), c = 2.0 / (9.0 * df);
+        double v = 1 - c + z * Math.sqrt(c);
+        return df * v * v * v / 2.0;
+    }
+
+    private static String r3(double v) { return String.valueOf(Math.round(v * 1000) / 1000.0); }
 
     /** (intercept - 1) / (mean_chi2 - 1) — near 0 means genuine polygenicity, well above 0 means confounding. */
     public static double attenuationRatio(double ldscIntercept, double meanChi2) {

@@ -214,7 +214,9 @@ public class RequiredData {
         List<String> want = new ArrayList<>();
         String path = CONFIGURED.getOrDefault(MiniJson.getStr(it, "id", ""), MiniJson.getStr(it, "path", ""));
         String recipe = MiniJson.getStr(it, "recipe", "");
-        if (recipe.equals("roadmap") || recipe.equals("lift-roadmap")) {
+        if (it.get("files") instanceof List) {          // an unpacked folder: these files show it is complete
+            for (Object o : MiniJson.asArray(it.get("files"))) want.add(String.valueOf(o));
+        } else if (recipe.equals("roadmap") || recipe.equals("lift-roadmap")) {
             String base = recipe.equals("roadmap") ? "regulatory_data/" : "regulatory_data/GRCh38/";
             for (Object e : MiniJson.asArray(it.get("eids") != null ? it.get("eids") : roadmapEids()))
                 for (String mk : MARKS) want.add(base + e + "/" + e + "-" + mk + ".narrowPeak.gz");
@@ -239,7 +241,7 @@ public class RequiredData {
         return f != null ? f : ToolLocator.binary(new File("."), id);
     }
 
-    static List<Object> roadmapEids() { return new ArrayList<>(Arrays.asList("E034", "E065", "E073", "E096", "E098", "E106")); }
+    static List<Object> roadmapEids() { return new ArrayList<>(Arrays.asList("E032", "E034", "E065", "E073", "E096", "E098", "E106")); }
 
     static String jointLibPath(String envName) {
         String env = System.getenv(envName);
@@ -431,6 +433,21 @@ public class RequiredData {
             throw new IOException(name + " not found in the download");
         } else if (how.startsWith("untar:")) {
             untarGz(dl, new File(how.substring("untar:".length())));
+        } else if (how.startsWith("untar-flat:")) {
+            // "untar-flat:<dir>:<prefix>": every file into <dir> by its own name, <prefix> removed from it
+            String[] a = how.substring("untar-flat:".length()).split(":", 2);
+            File dir = new File(a[0]), tmp = new File(DOWNLOADS, dir.getName() + ".untar");
+            deleteTree(tmp);
+            untarGz(dl, tmp);
+            dir.mkdirs();
+            try (java.util.stream.Stream<Path> files = Files.walk(tmp.toPath())) {
+                for (Path f : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
+                    String n = f.getFileName().toString();
+                    if (a.length > 1 && n.startsWith(a[1])) n = n.substring(a[1].length());
+                    Files.move(f, new File(dir, n).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            deleteTree(tmp);
         } else {
             throw new IOException("unknown unpack step " + how);
         }
@@ -477,7 +494,8 @@ public class RequiredData {
     }
 
     /**
-     * 1000 Genomes EUR panel: the 503 EUR samples of phase 3, autosomes, biallelic, IDs present, duplicates removed.
+     * 1000 Genomes panel of one super-population ("population", EUR by default: the 503 EUR samples of phase 3; EAS:
+     * 504), autosomes, biallelic, IDs present, duplicates removed.
      * Autosomes only, like the GRCh37 panel the article used: PLINK 1.9 rejects the GRCh38 "PAR1"/"PAR2" codes.
      */
     static void buildPanel(Map<String, Object> it) throws Exception {
@@ -493,8 +511,10 @@ public class RequiredData {
             if (!f.isFile()) fetch(MiniJson.getStr(s, "url", ""), f, ExampleDataInstaller.num(s.get("bytes")) > 0 ? ExampleDataInstaller.num(s.get("bytes")) : -1, null);
             src.put(f.getName(), f);
         }
-        // EUR samples of phase 3 (the 2,504 unrelated): the same 503 people in both builds
-        File keep = new File(work, "eur_keep.txt");
+        // the population's samples of phase 3 (the 2,504 unrelated): the same people in both builds
+        String pop = MiniJson.getStr(it, "population", "EUR");
+        int want = (int) ExampleDataInstaller.num(it.get("samples")) > 0 ? (int) ExampleDataInstaller.num(it.get("samples")) : 503;
+        File keep = new File(work, pop.toLowerCase(Locale.ROOT) + "_keep.txt");
         File phase3Psam = src.get("phase3_corrected.psam");
         List<String> ids = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(new FileReader(phase3Psam))) {
@@ -503,10 +523,10 @@ public class RequiredData {
             String line;
             while ((line = br.readLine()) != null) {
                 String[] f = line.split("\t");
-                if (sp >= 0 && f.length > sp && f[sp].equals("EUR")) ids.add(f[iid]);
+                if (sp >= 0 && f.length > sp && f[sp].equals(pop)) ids.add(f[iid]);
             }
         }
-        if (ids.size() != 503) throw new IOException("expected 503 EUR samples in phase3_corrected.psam, found " + ids.size());
+        if (ids.size() != want) throw new IOException("expected " + want + " " + pop + " samples in phase3_corrected.psam, found " + ids.size());
         Files.write(keep.toPath(), ids);
         File pgenZst = null, pvar = null, psam = src.get("hg38.psam") != null ? src.get("hg38.psam") : phase3Psam;
         for (File f : src.values()) {
@@ -522,7 +542,7 @@ public class RequiredData {
         Files.write(dot.toPath(), Collections.singletonList("."));
         String out = MiniJson.getStr(it, "path", "").replaceAll("\\.bed$", "");
         new File(out).getAbsoluteFile().getParentFile().mkdirs();
-        System.out.println("   keeping the 503 EUR samples");
+        System.out.println("   keeping the " + want + " " + pop + " samples");
         exec(Arrays.asList(plink2, "--pgen", pgen.getPath(), "--pvar", pvar.getPath(), "--psam", psam.getPath(),
             "--keep", keep.getPath(), "--autosome", "--max-alleles", "2", "--exclude", dot.getPath(), "--rm-dup", "exclude-all",
             "--make-bed", "--memory", "6000", "--threads", "4", "--out", out), null);   // bounded: setup may run beside the app

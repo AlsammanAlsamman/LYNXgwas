@@ -1,0 +1,73 @@
+{
+  "upload_type": "software",
+  "title": "LYNXgwas: local-first, automated locus fine-mapping and cross-study comparison of GWAS summary statistics (desktop edition)",
+  "creators": [
+    {
+      "name": "Alsamman, Alsamman M.",
+      "affiliation": "Arthritis and Clinical Immunology Research Program, Oklahoma Medical Research Foundation, Oklahoma City, OK, United States",
+      "orcid": "0000-0002-7765-5035"
+    },
+    {
+      "name": "Adeel, Muhammad M.",
+      "affiliation": "Arthritis and Clinical Immunology Research Program, Oklahoma Medical Research Foundation, Oklahoma City, OK, United States",
+      "orcid": "0000-0002-8937-074X"
+    },
+    {
+      "name": "Mahmoud, Zakaria",
+      "affiliation": "Bioinformatics Laboratory, College of Computing, Mohammed VI Polytechnic University (UM6P), Ben Guerir, Morocco",
+      "orcid": "0009-0004-6015-325X"
+    },
+    {
+      "name": "Mousa, Khaled H.",
+      "affiliation": "Agricultural Genetic Engineering Research Institute (AGERI), Agricultural Research Center (ARC), Giza, Egypt",
+      "orcid": "0000-0001-6002-5320"
+    },
+    {
+      "name": "El Allali, Achraf",
+      "affiliation": "Bioinformatics Laboratory, College of Computing, Mohammed VI Polytechnic University (UM6P), Ben Guerir, Morocco",
+      "orcid": "0000-0002-4561-2161"
+    },
+    {
+      "name": "Nath, Swapan K.",
+      "affiliation": "Arthritis and Clinical Immunology Research Program, Oklahoma Medical Research Foundation, Oklahoma City, OK, United States",
+      "orcid": "0000-0001-6013-9328"
+    }
+  ],
+  "description": "<p>LYNXgwas is an open-source, local-first application for GWAS summary statistics. It runs on the user's computer, so the data need not be uploaded. It checks each dataset's inputs (sample size, genome build, allele coding and allele frequencies), defines loci, fine-maps every locus with SuSiE, Wakefield approximate Bayes factors and GCTA-COJO, fine-maps loci jointly across studies (mvSuSiE, SuSiEx), combines studies by meta-analysis (fixed-effect or MR-MEGA), runs the MAGMA gene test, estimates heritability (LD score regression, HESS), ranks candidate causal variants with a machine-learning model, and annotates loci with histone marks, single-cell enhancer-gene links, promoter-capture Hi-C links, Open Targets locus-to-gene scores and gnomAD constraint. Results are shown in interactive views, including a locus viewer and two cross-study views (Locus Serpent Plot and Gene Constellation). An optional AI agent can run analyses from plain-language requests, with a local open-source model if preferred.</p><p>Install with <code>pip install lynxgwas</code> (https://pypi.org/project/lynxgwas/). The server edition is archived separately (lynxgwas-server). This record archives the source code of the release named in its version field.</p><h3>Article</h3><p>This record accompanies the article <i>LYNXgwas: local-first, automated locus fine-mapping and cross-study comparison of GWAS summary statistics</i> by Alsamman M. Alsamman, Muhammad M. Adeel, Zakaria Mahmoud, Khaled H. Mousa, Achraf El Allali and Swapan K. Nath (Alsamman and Adeel contributed equally; corresponding authors Swapan K. Nath and Achraf El Allali).</p><p><b>Abstract.</b> Studies of one disease usually agree on where a genome-wide association study (GWAS) locus lies but not on its causal variant, and fine-mapping each study against an external linkage disequilibrium (LD) panel adds error that comparing studies can expose. LYNXgwas fine-maps GWAS summary statistics and compares them across studies in one local-first application: it runs on the user's computer, so the data need not be uploaded; a public UM6P server (<a href=\"https://bioinformatics.um6p.ma/lynxgwas/\">https://bioinformatics.um6p.ma/lynxgwas/</a>) runs the same analyses in a private workspace deleted after 15 days. From summary statistics and public reference data it runs SuSiE, approximate Bayes factor and GCTA-COJO fine-mapping, joint fine-mapping and meta-analysis (fixed-effect or MR-MEGA) across studies, MAGMA, heritability estimation and a ranking of candidate variants; and annotates loci with histone marks, enhancer–gene and promoter-capture Hi-C links, Open Targets locus-to-gene scores and gnomAD constraint. Checks of sample size, genome build, allele coding and allele frequencies run first. On 35 public GWAS of seven diseases, credible sets of studies of one disease overlapped in 82% of pairs while their top variants agreed in 21%; joint fine-mapping shrank the credible set below every single study's in half of comparisons; the checks found wrong builds, sample sizes and reversed alleles; meta-analysis of four lupus studies gave 53 loci, against at most 40 in one; and against FinnGen's in-sample-LD fine-mapping the ranking placed the variant first at 61.5% of loci, against 50.5% for SuSiE with an external panel and 61.5% for the lead SNP. LYNXgwas is open source (MIT).</p>",
+  "access_right": "open",
+  "license": "MIT",
+  "keywords": [
+    "GWAS",
+    "genome-wide association study",
+    "fine-mapping",
+    "summary statistics",
+    "SuSiE",
+    "mvSuSiE",
+    "SuSiEx",
+    "meta-analysis",
+    "MR-MEGA",
+    "MAGMA",
+    "heritability",
+    "linkage disequilibrium",
+    "causal variant",
+    "data privacy",
+    "LYNXgwas"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/AlsammanAlsamman/LYNXgwas",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://pypi.org/project/lynxgwas/",
+      "relation": "isIdenticalTo",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://github.com/AlsammanAlsamman/lynxgwas-server",
+      "relation": "isSourceOf",
+      "resource_type": "software"
+    }
+  ]
+}

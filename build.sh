@@ -83,6 +83,10 @@ javac -encoding UTF-8 -d bin -cp "bin$LIBCP" \
   src/analysis/RegulatoryPeakIndex.java \
   src/analysis/RefBuild.java \
   src/analysis/Sce2gLinks.java \
+  src/analysis/GnomadAf.java \
+  src/analysis/GeneConstraint.java \
+  src/analysis/MetaAnalysis.java \
+  src/analysis/SampleOverlap.java \
   src/analysis/RegulatoryEnrichmentAnalyzer.java \
   src/analysis/MiniJson.java \
   src/analysis/LlmClient.java \

@@ -23,7 +23,7 @@ import java.util.zip.*;
 public class ExampleDataInstaller {
 
     /** Zenodo concept record of the example data; any version's record id also works. Overridable in CONFIG. */
-    static final String DEFAULT_ZENODO_RECORD = "";
+    static final String DEFAULT_ZENODO_RECORD = "25582087";   // doi:10.5281/zenodo.25582087 (any version id; the latest version is used)
     static final String ZENODO_API = "https://zenodo.org/api/records/";
     static final File CONFIG = new File("config/example_data.json");
     static final File HOME = new File("example-data");
@@ -33,13 +33,15 @@ public class ExampleDataInstaller {
     static final String GFF3_URL = "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_37/"
         + "GRCh37_mapping/gencode.v37lift37.annotation.gff3.gz";
     static final long GFF3_BYTES = 1_700_000_000L;
-    /** The projects of the example-data pack (version 1), to tell whether a workspace already has them. */
+    /** The projects of the example-data pack (version 5: 35 datasets and 4 meta-analyses), to tell whether a workspace already has them. */
     static final List<String> PACK_PROJECTS = Arrays.asList(
         "alz-demo", "alz-src-bellenguez2022", "alz-src-eadb2026", "alz-src-finngen-r12", "alz-src-nicolas2025",
         "cad-demo", "cad-src-aragam2022", "cad-src-hartiala2021", "cad-src-nam2026", "cad-src-nikpay2015",
         "ibd-demo", "ibd-src-delange2017uc", "ibd-src-finngen-r12", "ibd-src-liu2015", "ibd-src-zorina2023",
+        "meta-demo-alz", "meta-demo-ibd", "meta-demo-ra", "meta-demo-sle",
         "ra-demo", "ra-src-eyre2012", "ra-src-finngen-r12", "ra-src-glanville2021", "ra-src-stahl2010",
         "scz-demo", "scz-src-clozuk2018", "scz-src-pgc1-2011", "scz-src-pgc2-2014", "scz-src-sweden2013",
+        "sle-src-bentham2015", "sle-src-finngen-r12", "sle-src-julia2018", "sle-src-verma2024", "sle-src-wang2021",
         "t2d-demo", "t2d-src-diamante2022", "t2d-src-finngen-r12", "t2d-src-mahajan2018", "t2d-src-scott2017");
     static final Set<String> ALLOWED_TOP =new HashSet<>(Arrays.asList(
         "projects", "output", "regulatory_data", "pack.json", "README.md", "LICENSE.txt"));
@@ -194,7 +196,7 @@ public class ExampleDataInstaller {
 
             if ("example".equals(p.kind)) {
                 Map<String, Object> st = readState();
-                st.put("installed_version", s != null ? s.version : String.valueOf(pack.getOrDefault("version", "")));
+                st.put("installed_version", s != null && s.version != null && !s.version.isEmpty() ? s.version : String.valueOf(pack.getOrDefault("version", "")));
                 st.put("installed_at", java.time.Instant.now().toString());
                 if (s != null && !s.doi.isEmpty()) st.put("doi", s.doi);
                 st.put("projects", new ArrayList<>(p.installed));
@@ -268,7 +270,8 @@ public class ExampleDataInstaller {
         Map<String, Object> rec;
         try (InputStream in = c.getInputStream()) { rec = MiniJson.asObject(MiniJson.parse(new String(readAll(in), StandardCharsets.UTF_8))); }
         Map<String, Object> meta = rec.get("metadata") instanceof Map ? MiniJson.asObject(rec.get("metadata")) : new HashMap<>();
-        s.title = MiniJson.getStr(meta, "title", s.title);
+        // The record also holds the source code of both editions, so its title and version describe the
+        // software: keep our own heading, and take the data version from the pack file name below.
         s.version = MiniJson.getStr(meta, "version", "");
         s.doi = MiniJson.getStr(rec, "doi", "");
         Map<String, Object> links = rec.get("links") instanceof Map ? MiniJson.asObject(rec.get("links")) : new HashMap<>();
@@ -283,6 +286,8 @@ public class ExampleDataInstaller {
             String key = MiniJson.getStr(e, "key", MiniJson.getStr(e, "filename", ""));
             if (!key.matches("lynxgwas-example-data.*\\.zip")) continue;
             s.fileName = key;
+            java.util.regex.Matcher vm = java.util.regex.Pattern.compile("lynxgwas-example-data-v(\\d+)\\.zip").matcher(key);
+            if (vm.matches()) s.version = vm.group(1);
             s.size = num(e.containsKey("size") ? e.get("size") : e.get("filesize"));
             String sum = MiniJson.getStr(e, "checksum", "");
             if (sum.startsWith("md5:")) s.md5 = sum.substring(4);
@@ -302,6 +307,7 @@ public class ExampleDataInstaller {
         if (expected > 0 && have > expected) { part.delete(); have = 0; }
         p.phase(label, expected);
         p.bytesDone = have;
+        long total = expected;   // without an expected size, the server's Content-Length is the target
         for (int attempt = 1; ; attempt++) {
             try {
                 HttpURLConnection c = open(url, have);
@@ -311,7 +317,10 @@ public class ExampleDataInstaller {
                 if (code != 200 && code != 206) throw new IOException("the server answered " + code + " for " + url);
                 if (!append) { have = 0; p.bytesDone = 0; }
                 long len = c.getContentLengthLong();
-                if (expected <= 0) { p.bytesTotal = len + have; }
+                if (expected <= 0) {
+                    if (len > 0) total = len + have;
+                    p.bytesTotal = total;
+                }
                 else if (len > 0 && have + len != expected) {
                     // retrying cannot help: the server holds a different file than the record describes
                     part.delete();
@@ -329,8 +338,9 @@ public class ExampleDataInstaller {
                         if (p.cancelled) throw new CancelledException();
                     }
                 }
-                if (expected > 0 && have != expected)
-                    throw new IOException("the download stopped at " + have + " of " + expected + " bytes");
+                // a dropped connection ends the stream early without an error: retry, continuing from `have`
+                if (total > 0 && have != total)
+                    throw new IOException("the download stopped at " + have + " of " + total + " bytes");
                 return;
             } catch (CancelledException | MismatchException e) {
                 throw e;
@@ -527,6 +537,13 @@ public class ExampleDataInstaller {
                 out.write(buf, 0, n);
                 if (p.cancelled) throw new CancelledException();
             }
+        } catch (CancelledException e) {
+            throw e;
+        } catch (IOException e) {
+            // a damaged download must not be resumed next time: start that file afresh
+            gz.delete();
+            tmp.delete();
+            throw new IOException("The gene annotation download was damaged (" + e.getMessage() + "); please try again.");
         }
         Files.move(tmp.toPath(), gff.toPath(), StandardCopyOption.REPLACE_EXISTING);
         gz.delete();

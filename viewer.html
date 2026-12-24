@@ -902,6 +902,27 @@ function setRankSelection(panelEl, snp) {
   }
 }
 
+// gnomAD frequency of a SNP's effect allele (offline pack), written into a ranking-table cell when it arrives
+const gnomadCache = new Map();
+function fillGnomadCell(td, chr, pos, ea, nea) {
+  if (!td || !PROJECT_API) return;
+  const key = chr + ':' + pos + ':' + ea + ':' + nea;
+  let p = gnomadCache.get(key);
+  if (!p) {
+    p = fetch(PROJECT_API + '/gnomad-af?chr=' + encodeURIComponent(chr) + '&pos=' + pos + '&ea=' + encodeURIComponent(ea) + '&nea=' + encodeURIComponent(nea))
+      .then(r => r.json()).catch(() => null);
+    gnomadCache.set(key, p);
+  }
+  p.then(d => {
+    if (!d || !d.available) { td.textContent = ''; td.title = 'gnomAD frequency pack not installed'; return; }
+    if (!d.found) { td.textContent = '–'; td.title = 'Not in the gnomAD pack: AF < 0.001 in every large population, or not a PASS SNV'; return; }
+    const v = d['af_' + d.pop];
+    td.textContent = v == null ? '–' : (v < 0.01 ? v.toExponential(1) : v.toFixed(3));
+    td.title = (d.rsid ? d.rsid + ' · ' : '') + 'effect allele ' + ea + (d.strand_flip ? ' (other strand)' : '') + '\n'
+      + ['afr', 'amr', 'asj', 'eas', 'fin', 'nfe', 'oth'].map(k => k + ' ' + (d['af_' + k] == null ? '–' : Number(d['af_' + k]).toFixed(4))).join('\n');
+  });
+}
+
 function rankChip(run, data, panelEl) {
   const chip = document.createElement('span');
   chip.className = 'fm-chip';
@@ -941,6 +962,7 @@ function rankChip(run, data, panelEl) {
        ['P', 'GWAS p-value'], ['Beta (SE)', 'Effect of the effect allele'], ['Alleles', 'Effect / other allele'], ['Position', 'Chromosome:position'],
        ['r²', 'LD r² with the locus lead SNP'], ['SuSiE', 'SuSiE PIP (● = in a credible set)'], ['ABF', 'Approximate-Bayes-factor PIP'],
        ['COJO', '✓ = selected as an independent signal'], ['Joint', 'Joint (mvSuSiE) PIP across datasets'], ['CADD', 'CADD v1.6 PHRED'],
+       ['gnomAD', 'gnomAD v2.1.1 genomes: frequency of the effect allele in the project’s population (hover for every population; – = not in gnomAD at AF ≥ 0.001)'],
        ['Function', 'Coding / UTR position and histone peaks in the disease tissue'],
        ['Other datasets', 'Other datasets of the same disease in the cross-dataset run: share with the SNP in a credible set, as their top SNP, genome-wide significant, with the same effect direction'],
        ['Gene', 'Nearest gene'], ['Why', 'What sets this SNP above the locus average']]
@@ -964,10 +986,12 @@ function rankChip(run, data, panelEl) {
           g && isFinite(g.beta) ? g.beta.toFixed(3) + (isFinite(g.se) ? ' (' + g.se.toFixed(3) + ')' : '') : '',
           f[col('ea')] + '/' + f[col('nea')], f[col('chr')] + ':' + fmtN(pos), r2 >= 0 ? r2.toFixed(2) : '–',
           num('susie_pip', 2) + (v('in_susie_cs') === 1 ? ' ●' : ''), num('abf_pip', 2), v('cojo_selected') === 1 ? '✓' : '',
-          v('has_joint') === 1 ? num('joint_pip', 2) : '–', num('cadd_phred', 1), fn || '–', rep, f[col('nearest_gene')], f[col('top_reasons')]];
+          v('has_joint') === 1 ? num('joint_pip', 2) : '–', num('cadd_phred', 1), '…', fn || '–', rep, f[col('nearest_gene')], f[col('top_reasons')]];
+        const GNOMAD_COL = 13;
         const tr = document.createElement('tr');
         tr.className = 'rank-row';
         cells.forEach((c, i) => { const td = document.createElement('td'); td.textContent = c; if (i === cells.length - 1) td.className = 'why'; tr.appendChild(td); });
+        fillGnomadCell(tr.children[GNOMAD_COL], f[col('chr')], pos, f[col('ea')], f[col('nea')]);
         const snp = { locusId: data.id, id: f[col('snp_id')], pos, rank: f[col('rank')] };
         if (rankSelection && rankSelection.locusId === data.id && rankSelection.pos === pos) tr.classList.add('sel');
         tr.addEventListener('click', () => {
@@ -1029,17 +1053,33 @@ function magmaChip(run, data, panelEl) {
         + 'bold = significant after Bonferroni across the ' + lines.length + ' genes tested here.';
       const tbl = document.createElement('table');
       const thead = document.createElement('tr');
-      ['Gene', 'Position', 'SNPs', 'Z', 'p'].forEach(t => { const th = document.createElement('th'); th.textContent = t; thead.appendChild(th); });
+      [['Gene', ''], ['Position', ''], ['SNPs', ''], ['Z', ''], ['p', ''],
+       ['pLI', 'gnomAD v4.1 probability of loss-of-function intolerance'],
+       ['LOEUF', 'gnomAD v4.1 loss-of-function observed/expected upper bound (below 0.6 = intolerant)']]
+        .forEach(([t, tip]) => { const th = document.createElement('th'); th.textContent = t; if (tip) th.title = tip; thead.appendChild(th); });
       tbl.appendChild(thead);
       lines.forEach(l => {
         const f = l.split('\t');
         const tr = document.createElement('tr');
         if (f[col('significant')] === 'yes') tr.className = 'sig';
         const pos = 'chr' + f[col('chr')] + ':' + Number(f[col('start')]).toLocaleString() + '–' + Number(f[col('stop')]).toLocaleString();
-        [f[col('gene')], pos, f[col('nsnps')], Number(f[col('magma_z')]).toFixed(2), Number(f[col('magma_p')]).toExponential(2)]
+        [f[col('gene')], pos, f[col('nsnps')], Number(f[col('magma_z')]).toFixed(2), Number(f[col('magma_p')]).toExponential(2), '', '']
           .forEach(v => { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); });
+        tr.dataset.gene = f[col('gene')];
         tbl.appendChild(tr);
       });
+      // gnomAD constraint of the genes, one request for the table
+      const genesHere = lines.map(l => l.split('\t')[col('gene')]);
+      fetch(SERVER + '/api/gene-constraint?genes=' + encodeURIComponent(genesHere.join(','))).then(r => r.json()).then(d => {
+        if (!d || !d.available) return;
+        tbl.querySelectorAll('tr[data-gene]').forEach(tr => {
+          const c = d.genes[tr.dataset.gene];
+          if (!c) return;
+          tr.children[5].textContent = c.pLI == null ? '' : c.pLI.toFixed(2);
+          tr.children[6].textContent = c.LOEUF == null ? '' : c.LOEUF.toFixed(2);
+          if (c.LOEUF != null && c.LOEUF < 0.6) tr.children[6].style.fontWeight = '700';
+        });
+      }).catch(() => {});
       wrap.append(cap, tbl);
       chip.closest('.fm-strip').insertAdjacentElement('afterend', wrap);
       btn.textContent = 'Hide genes';
@@ -2700,7 +2740,7 @@ function renderSce2gTrack(g, sce, xScale) {
       const xs = clip(xm), xe = clip(xt);
       const depth = 18 + Math.min(60, Math.abs(xe - xs) / 6);
       g.append('path').attr('d', `M${xs},${SCE_BASE} Q${(xs + xe) / 2},${SCE_BASE + depth} ${xe},${SCE_BASE}`)
-        .attr('fill', 'none').attr('stroke', '#334155').attr('stroke-opacity', 0.75).attr('stroke-width', 0.8 + 4 * l.e2g);
+        .attr('fill', 'none').attr('stroke', '#334155').attr('stroke-opacity', 0.75).attr('stroke-width', 0.8 + 4 * sceWidth(sce, l.e2g));
       g.append('circle').attr('cx', xe).attr('cy', SCE_BASE).attr('r', 2.5).attr('fill', '#111827');
       if (xt >= x0 && xt <= x1)
         g.append('text').attr('x', xe).attr('y', SCE_BASE + depth / 2 + 14 + (k % 2) * 11).attr('text-anchor', 'middle')
@@ -2720,7 +2760,12 @@ function renderSce2gTrack(g, sce, xScale) {
   g.append('text').attr('x', lx + 14).attr('y', ly).attr('font-size', 8.5).attr('fill', '#64748b').text('credible-set SNP in an element');
   lx += 170;
   g.append('text').attr('x', lx).attr('y', ly).attr('font-size', 8.5).attr('fill', '#64748b')
-    .text('bar height = cell types calling it · arcs: target genes of the nearest element, width = E2G score');
+    .text('bar height = cell types calling it · arcs: target genes of the nearest element, width = ' + (sce.score_label || 'E2G score'));
+}
+
+// Arc width from a link score: E2G scores are 0-1; CHiCAGO scores (promoter-capture Hi-C) start at 5, so 20 = full width
+function sceWidth(sce, v) {
+  return sce && sce.score_label === 'CHiCAGO score' ? Math.min(1, v / 20) : v;
 }
 
 function renderSce2gPanel(panelEl, data) {
@@ -2732,8 +2777,8 @@ function renderSce2gPanel(panelEl, data) {
   const opts = (sce.presets || []).map(p => `<option value="${p.id}"${p.id === sce.preset ? ' selected' : ''}>${escapeHtml(p.label)} (${p.n})</option>`).join('');
   const nr = sce.nearest;
   const links = nr ? (nr.links || []).slice(0, 5).map(l =>
-    `<b><i>${escapeHtml(l.gene)}</i></b> E2G ${l.e2g.toFixed(2)} · ABC ${l.abc.toFixed(2)} · Kendall ${l.kendall.toFixed(2)} <span style="color:#94a3b8">(${l.n} cell type${l.n === 1 ? '' : 's'}; best ${escapeHtml(l.top_ct)})</span>`).join('<br>') : '';
-  const csg = (sce.cs_gene_scores || []).slice(0, 5).map(g => `<b><i>${escapeHtml(g.gene)}</i></b> ${g.score.toFixed(3)} <span style="color:#94a3b8">(${g.snps} SNP${g.snps === 1 ? '' : 's'}, best E2G ${g.best_e2g.toFixed(2)})</span>`).join('<br>');
+    `<b><i>${escapeHtml(l.gene)}</i></b> ${sce.score_label === 'CHiCAGO score' ? 'CHiCAGO ' + l.e2g.toFixed(1) : 'E2G ' + l.e2g.toFixed(2) + ' · ABC ' + l.abc.toFixed(2) + ' · Kendall ' + l.kendall.toFixed(2)} <span style="color:#94a3b8">(${l.n} cell type${l.n === 1 ? '' : 's'}; best ${escapeHtml(l.top_ct)})</span>`).join('<br>') : '';
+  const csg = (sce.cs_gene_scores || []).slice(0, 5).map(g => `<b><i>${escapeHtml(g.gene)}</i></b> ${g.score.toFixed(3)} <span style="color:#94a3b8">(${g.snps} SNP${g.snps === 1 ? '' : 's'}, best ${sce.score_label === 'CHiCAGO score' ? 'CHiCAGO ' + g.best_e2g.toFixed(1) : 'E2G ' + g.best_e2g.toFixed(2)})</span>`).join('<br>');
   const ucsc = nr ? `https://genome.ucsc.edu/cgi-bin/hgTracks?db=${sce.build === 'GRCh38' ? 'hg38' : 'hg19'}&position=chr${encodeURIComponent(String(data.chr).replace(/^chr/, ''))}:${nr.s + 1}-${nr.e}&highlight=${sce.build === 'GRCh38' ? 'hg38' : 'hg19'}.chr${String(data.chr).replace(/^chr/, '')}:${nr.s + 1}-${nr.e}` : '';
   const strip = (sce.cell_types || []).map(c => {
     const col = SCE_COLORS[c.cls] || '#cbd5e1';

@@ -77,6 +77,9 @@ def ensure_workspace_assets(workspace: Path) -> None:
     # The bundled scE2G enhancer-gene links (Sheth, Qiu et al.), read by the viewer track and the summary page
     if bundled_path("regulatory_links").is_dir():
         sync_tree(bundled_path("regulatory_links"), workspace / "regulatory_links")
+    # gnomAD gene constraint, shown next to genes
+    if bundled_path("gene_data").is_dir():
+        sync_tree(bundled_path("gene_data"), workspace / "gene_data")
     # Where "Add example data" finds the article's example data (a Zenodo record)
     example_cfg = bundled_path("config", "example_data.json")
     if example_cfg.is_file():

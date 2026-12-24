@@ -177,7 +177,9 @@ public final class GenomeHeritability {
         LdscRegression.Result r = LdscRegression.fit(y, l, w, n, m, LdscRegression.DEFAULT_BLOCKS);
         if (caseControl) LdscRegression.toLiability(r, cfg.prevalence, samplePrev);
 
-        String json = toJson(r, rows, matched, fromP, m, nDefinition);
+        String pop = ldDir.getName().toLowerCase(Locale.ROOT).startsWith("eas") ? "EAS" : "EUR";
+        String json = toJson(r, rows, matched, fromP, m, nDefinition,
+            "1000 Genomes " + pop + ", HapMap3 SNPs (" + pop.toLowerCase(Locale.ROOT) + "_w_ld_chr)");
         File out = resultFile(cfg);
         out.getParentFile().mkdirs();
         Files.write(out.toPath(), json.getBytes("UTF-8"));
@@ -194,8 +196,12 @@ public final class GenomeHeritability {
     private static String num(double v) { return Double.isNaN(v) || Double.isInfinite(v) ? "null" : String.format(Locale.ROOT, "%.6g", v); }
 
     static String toJson(LdscRegression.Result r, long rows, long matched, long fromP, double m, String nDefinition) {
+        return toJson(r, rows, matched, fromP, m, nDefinition, "1000 Genomes EUR, HapMap3 SNPs (eur_w_ld_chr)");
+    }
+
+    static String toJson(LdscRegression.Result r, long rows, long matched, long fromP, double m, String nDefinition, String ldLabel) {
         return "{\"method\":\"LD score regression (two-step estimator, 200-block jackknife)\""
-            + ",\"ld_scores\":\"1000 Genomes EUR, HapMap3 SNPs (eur_w_ld_chr)\""
+            + ",\"ld_scores\":\"" + ldLabel + "\""
             + ",\"timestamp\":" + System.currentTimeMillis()
             + ",\"gwas_rows\":" + rows + ",\"snps_matched\":" + matched + ",\"snps_used\":" + r.nSnps
             + ",\"chi2_from_p\":" + fromP + ",\"m\":" + num(m)

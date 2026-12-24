@@ -55,6 +55,9 @@ DATA_EXCLUDE = re.compile(r"^locus_\d+\.js$")
 # heritability/ldsc_input.sumstats.gz is the munged GWAS (a z-score for every SNP): derived from the summary
 # statistics, which are not ours to redistribute; the result is ldsc.json
 HERITABILITY_EXCLUDE = re.compile(r"\.sumstats(\.gz)?$")
+# cache/: the null-SNP z-scores of joint fine-mapping and of the sample-overlap test are derived from the summary
+# statistics too (and the overlap cache names the building machine's GWAS path); the app rebuilds both when needed
+CACHE_EXCLUDE = re.compile(r"^(mvsusie_null_z.*\.rds|null_z_hm3\.bin(\.tmp)?)$")
 
 
 def latest_runs(runs_dir: Path) -> list[Path]:
@@ -75,7 +78,16 @@ def latest_runs(runs_dir: Path) -> list[Path]:
     return [d for _, d in best.values()]
 
 
-def select_files(ws: Path, jobs: list[str]) -> list[tuple[Path, str]]:
+def project_gwas(P: Path) -> Path | None:
+    """The project's GWAS file (gwas.file of config.properties), resolved; None when unset."""
+    for line in (P / "config.properties").read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("gwas.file="):
+            v = line[len("gwas.file="):].strip().replace("\\:", ":").replace("\\\\", "\\")
+            return Path(v).resolve() if v else None
+    return None
+
+
+def select_files(ws: Path, jobs: list[str], skip: frozenset[str] = frozenset()) -> list[tuple[Path, str]]:
     """(source file, path inside the pack) for everything that goes into the pack."""
     out: list[tuple[Path, str]] = []
 
@@ -86,19 +98,23 @@ def select_files(ws: Path, jobs: list[str]) -> list[tuple[Path, str]]:
                     p = Path(root) / f
                     out.append((p, arc + "/" + p.relative_to(src).as_posix()))
 
-    projects = sorted(p for p in (ws / "projects").iterdir() if (p / "config.properties").is_file())
+    projects = sorted(p for p in (ws / "projects").iterdir() if (p / "config.properties").is_file() and p.name not in skip)
     for P in projects:
         base = f"projects/{P.name}"
+        gwas = project_gwas(P)
         for e in sorted(P.iterdir()):
             if e.name in PROJECT_TOP_SKIP or PROJECT_TOP_SKIP_RE.search(e.name):
+                continue
+            if gwas is not None and e.resolve() == gwas:   # summary statistics kept in the project (meta-analysis)
                 continue
             if e.is_file():
                 out.append((e, f"{base}/{e.name}"))
             elif e.is_dir():
                 keep = {"data": lambda f: not DATA_EXCLUDE.match(f),
-                        "heritability": lambda f: not HERITABILITY_EXCLUDE.search(f)}.get(e.name, lambda f: True)
+                        "heritability": lambda f: not HERITABILITY_EXCLUDE.search(f),
+                        "cache": lambda f: not CACHE_EXCLUDE.match(f)}.get(e.name, lambda f: True)
                 add_tree(e, f"{base}/{e.name}", keep=keep)
-        for L in sorted((P / "loci_analysis").iterdir()):
+        for L in sorted((P / "loci_analysis").iterdir()) if (P / "loci_analysis").is_dir() else []:
             la = f"{base}/loci_analysis/{L.name}"
             if (L / "build.log").is_file():
                 out.append((L / "build.log", f"{la}/build.log"))
@@ -160,6 +176,7 @@ def main() -> None:
     ap.add_argument("--jobs", nargs="+", required=True, help="cross-dataset runs to include")
     ap.add_argument("--map", action="append", default=[], help='"<absolute path>=<placeholder>", most specific first')
     ap.add_argument("--blank", action="append", default=[], help="machine-only paths to clear (e.g. a local R library)")
+    ap.add_argument("--skip", nargs="+", default=[], help="projects of the workspace to leave out")
     ap.add_argument("--leak", action="append", default=[], help="strings that must not remain (e.g. the user name)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", required=True)
@@ -179,7 +196,7 @@ def main() -> None:
     rules.sort(key=lambda r: len(r[0]), reverse=True)
 
     t0 = time.time()
-    files = select_files(ws, a.jobs)
+    files = select_files(ws, a.jobs, frozenset(a.skip))
     total = sum(p.stat().st_size for p, _ in files)
     by_top = Counter()
     for p, arc in files:

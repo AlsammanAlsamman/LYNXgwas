@@ -77,9 +77,20 @@ def copy_config() -> None:
 
 
 def copy_regulatory_links() -> None:
-    """The bundled scE2G enhancer-gene links (regulatory_links/, built by scripts/regulatory/build_sce2g_pack.py)."""
+    """The bundled scE2G enhancer-gene links (regulatory_links/, built by scripts/regulatory/build_sce2g_pack.py).
+    The promoter-capture Hi-C pack (regulatory_links/pchic) is left out: it would take the wheel past PyPI's 100 MB
+    limit, so 'setup' downloads it (config/required_data.json, item pchic)."""
     src = ROOT / "regulatory_links"
     dest = BUNDLED / "regulatory_links"
+    reset(dest)
+    if src.is_dir():
+        shutil.copytree(src, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns("pchic"))
+
+
+def copy_gene_data() -> None:
+    """Gene-level tables shown next to genes (gene_data/: gnomAD constraint)."""
+    src = ROOT / "gene_data"
+    dest = BUNDLED / "gene_data"
     reset(dest)
     if src.is_dir():
         shutil.copytree(src, dest, dirs_exist_ok=True)
@@ -94,6 +105,7 @@ def main() -> None:
     copy_tools()
     copy_config()
     copy_regulatory_links()
+    copy_gene_data()
     n_classes = len(list((BUNDLED / "classes").rglob("*.class")))
     n_jars = len(list((BUNDLED / "lib").glob("*.jar")))
     print(f"Bundled {n_classes} class files, {n_jars} jar(s), web assets, and tool descriptors "

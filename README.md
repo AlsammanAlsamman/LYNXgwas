@@ -98,9 +98,9 @@ your own GWAS summary statistics and walk through the setup wizard.
 ### Example data
 
 To explore LYNXgwas before adding your own data, click **Download** on the home page's example-data
-banner (or **Example data** in the toolbar). It downloads the article's corpus from Zenodo (about
-800 MB; 3.3 GB on disk, plus the 1.7 GB GRCh37 gene annotation if you don't have it): 30 GWAS
-datasets across six diseases with every analysis already run, plus the cross-dataset run over all 30
+banner (or **Example data** in the toolbar). It downloads the article's corpus from Zenodo ([doi:10.5281/zenodo.25582087](https://doi.org/10.5281/zenodo.25582087); about
+790 MB; 3.6 GB on disk, plus the 1.7 GB GRCh37 gene annotation if you don't have it): 35 GWAS
+datasets across seven diseases and four meta-analyses with every analysis already run, plus the cross-dataset run over the 35
 (it opens as a Locus Serpent Plot and as a Gene Constellation). The download is checked and then added to
 your workspace, with a progress bar. Your own projects are never touched. The example projects include results only, not the
 original summary statistics, so they can be browsed but not re-run. See

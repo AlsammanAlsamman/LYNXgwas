@@ -39,6 +39,16 @@ public class ProjectPackExporter {
         java.util.regex.Pattern.CASE_INSENSITIVE);
     static final Set<String> MVSUSIE_KEEP = new HashSet<>(Arrays.asList(
         "meta.json", "result.json", "manifest.json", "run.log", "extract.txt", "ukb_snps.tsv"));
+    /**
+     * Files derived from the summary statistics, left out like the statistics themselves (the app rebuilds them):
+     * the viewer's .js copies of locus files, the munged GWAS of LD score regression and the null-SNP z-score caches.
+     */
+    static final Map<String, java.util.function.Predicate<String>> DERIVED_EXCLUDE = new HashMap<>();
+    static {
+        DERIVED_EXCLUDE.put("data", f -> !f.matches("locus_\\d+\\.js"));
+        DERIVED_EXCLUDE.put("heritability", f -> !f.matches(".*\\.sumstats(\\.gz)?"));
+        DERIVED_EXCLUDE.put("cache", f -> !f.matches("mvsusie_null_z.*\\.rds|null_z_hm3\\.bin(\\.tmp)?"));
+    }
     static final Set<String> PROJECT_TOP_SKIP = new HashSet<>(Arrays.asList(
         ".fingerprint_cache", "plink_subsets", "ld_results", "tmp", "plots", "loci_analysis", "input"));
     /** Gene annotations the importer can fetch from GENCODE when the importing workspace lacks them. */
@@ -130,7 +140,7 @@ public class ProjectPackExporter {
                     gffNames.add(g.getName());
                     if (g.getParent() != null) addRule(rules, g.getParent(), "@@LYNX_RESOURCES@@");
                 }
-                collectProject(new File("projects", id), "projects/" + id, files);
+                collectProject(new File("projects", id), "projects/" + id, files, gwas);
                 String eid = RegulatoryPeakIndex.resolveEid(id, cfg.diseaseName);
                 if (eid != null) eids.add(eid);
                 checkCancel(p);
@@ -231,14 +241,18 @@ public class ProjectPackExporter {
     }
 
     /** What a project contributes: everything the app reads, with the latest run of each tool at each locus. */
-    private static void collectProject(File dir, String arc, Map<File, String> out) throws IOException {
+    private static void collectProject(File dir, String arc, Map<File, String> out, File gwas) throws IOException {
         File[] top = dir.listFiles();
         if (top == null) return;
+        File gwasCanon = gwas == null ? null : gwas.getAbsoluteFile().getCanonicalFile();
         for (File e : top) {
             String n = e.getName();
             if (PROJECT_TOP_SKIP.contains(n) || n.endsWith(".bak") || n.endsWith(".hg18") || n.endsWith("_done")) continue;
+            // the summary statistics kept inside the project (a meta-analysis writes meta_gwas.tsv.gz there) go in
+            // only as input/, and only when asked for
+            if (gwasCanon != null && e.getAbsoluteFile().getCanonicalFile().equals(gwasCanon)) continue;
             if (e.isFile()) out.put(e, arc + "/" + n);
-            else if (e.isDirectory()) addTree(e, arc + "/" + n, out, n.equals("data") ? f -> !f.matches("locus_\\d+\\.js") : f -> true);
+            else if (e.isDirectory()) addTree(e, arc + "/" + n, out, DERIVED_EXCLUDE.getOrDefault(n, f -> true));
         }
         File[] loci = new File(dir, "loci_analysis").listFiles(File::isDirectory);
         if (loci == null) return;

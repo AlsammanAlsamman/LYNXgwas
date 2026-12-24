@@ -19,7 +19,7 @@ FROM rocker/r-ver:4.6.1
 
 ARG PLINK_URL=https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20250819.zip
 ARG GCTA_URL=https://github.com/jianyangqt/gcta/releases/download/v1.94.1/gcta-1.94.1-linux-x86_64-static
-ARG MAGMA_URL=https://vu.data.surfsara.nl/index.php/s/zkKbNeNOZAhFXZB/download
+ARG MAGMA_URL=https://raw.githubusercontent.com/cadeleeuw/MAGMA/dbaa4ff9e17853a1a82131666e5a1549b28a9baf/program/magma_v1.10.zip
 ARG GWAMA_URL=https://www.geenivaramu.ee/tools/GWAMA_v2.2.2.zip
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

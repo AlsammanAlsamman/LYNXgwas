@@ -16,15 +16,22 @@ import java.util.zip.GZIPInputStream;
  * genes) and project statistics (where the lead SNPs sit relative to the elements, and per-cell-type enrichment against
  * random SNPs matched on the distance to the nearest gene TSS).
  *
+ * A second source in the same file format, promoter-capture Hi-C (regulatory_links/pchic/, built by
+ * scripts/regulatory/build_pchic_pack.py from Javierre et al. 2016), adds 17 blood cell types; its score column is the
+ * CHiCAGO score. Its cell types are only in the "pchic" selection or named by id, so "all" stays scE2G.
+ *
  * Positions follow the scE2G files: an element is BED-like (start, end]; a SNP at pos is inside when start < pos <= end.
  */
 public class Sce2gLinks {
 
     public static final File DIR = new File("regulatory_links/sce2g");
+    /** Every source read, in this order: scE2G first, then promoter-capture Hi-C. */
+    static final File[] DIRS = {DIR, new File("regulatory_links/pchic")};
     static final String[] CLASSES = {"promoter", "genic", "intergenic"};
 
     public static class CellType {
-        public String id, label, group, lineage, file;
+        public String id, label, group, lineage, file, source;
+        public File dir;
         public int pairs;
     }
 
@@ -44,18 +51,26 @@ public class Sce2gLinks {
     private static final Map<String, Map<String, Chrom>> LOADED = new ConcurrentHashMap<>();
     private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();   // one per cell type: files load in parallel
     private static String citation = "", threshold = "";
+    /** Per source (manifest "resource"): {citation, threshold, score label}. */
+    private static final Map<String, String[]> SOURCES = new LinkedHashMap<>();
 
     // ── Manifest and selection ──────────────────────────────────────────
 
     public static synchronized List<CellType> cellTypes() {
         if (cellTypes != null) return cellTypes;
         List<CellType> out = new ArrayList<>();
-        File mf = new File(DIR, "manifest.json");
+        for (File dir : DIRS) {
+        File mf = new File(dir, "manifest.json");
         if (mf.isFile()) {
             try {
                 Map<String, Object> m = MiniJson.asObject(MiniJson.parse(new String(Files.readAllBytes(mf.toPath()), StandardCharsets.UTF_8)));
-                citation = MiniJson.getStr(m, "citation", "");
-                threshold = MiniJson.getStr(m, "threshold", "");
+                String source = MiniJson.getStr(m, "resource", dir.getName());
+                SOURCES.put(source, new String[]{MiniJson.getStr(m, "citation", ""), MiniJson.getStr(m, "threshold", ""),
+                    MiniJson.getStr(m, "score", "E2G score")});
+                if (dir == DIR) {
+                    citation = MiniJson.getStr(m, "citation", "");
+                    threshold = MiniJson.getStr(m, "threshold", "");
+                }
                 for (Object o : MiniJson.asArray(m.get("cell_types"))) {
                     Map<String, Object> e = MiniJson.asObject(o);
                     CellType c = new CellType();
@@ -66,11 +81,14 @@ public class Sce2gLinks {
                     c.file = MiniJson.getStr(e, "file", "");
                     Object p = e.get("pairs");
                     c.pairs = p instanceof Number ? ((Number) p).intValue() : 0;
-                    if (new File(DIR, c.file).isFile()) out.add(c);
+                    c.source = source;
+                    c.dir = dir;
+                    if (new File(dir, c.file).isFile()) out.add(c);
                 }
             } catch (Exception e) {
-                System.err.println("[scE2G] could not read the manifest: " + e.getMessage());
+                System.err.println("[scE2G] could not read the manifest " + mf + ": " + e.getMessage());
             }
+        }
         }
         cellTypes = out;
         return out;
@@ -81,6 +99,25 @@ public class Sce2gLinks {
     public static String citation() { cellTypes(); return citation; }
 
     public static String thresholdText() { cellTypes(); return threshold; }
+
+    /** The sources of these cell types, in source order: resource names, citations, thresholds and score labels. */
+    public static Map<String, Object> sourceInfo(List<CellType> cts) {
+        cellTypes();
+        Set<String> used = new LinkedHashSet<>();
+        for (String src : SOURCES.keySet()) for (CellType c : cts) if (src.equals(c.source)) { used.add(src); break; }
+        if (used.isEmpty()) used.add("scE2G");
+        List<String> res = new ArrayList<>(), cit = new ArrayList<>(), thr = new ArrayList<>(), sc = new ArrayList<>();
+        for (String u : used) {
+            String[] i = SOURCES.getOrDefault(u, new String[]{citation, threshold, "E2G score"});
+            res.add(u); cit.add(i[0]); thr.add(i[1]); sc.add(i[2]);
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("resource", String.join(" + ", res));
+        m.put("citation", String.join("; ", cit));
+        m.put("threshold", String.join("; ", thr));
+        m.put("score_label", used.size() == 1 && used.contains("PCHi-C") ? "CHiCAGO score" : "E2G score");
+        return m;
+    }
 
     static final Set<String> IMMUNE_DISEASES = new HashSet<>(Arrays.asList(
         "ra", "ibd", "sle", "lupus", "ms", "t1d", "celiac", "psoriasis", "crohn", "uc", "colitis", "asthma", "aitd",
@@ -96,6 +133,9 @@ public class Sce2gLinks {
         p.add(new String[]{"bm", "Bone marrow"});
         p.add(new String[]{"islets", "Pancreatic islets"});
         p.add(new String[]{"all", "All cell types"});
+        boolean pchic = false;
+        for (CellType c : cellTypes()) pchic |= "PCHi-C".equals(c.source);
+        if (pchic) p.add(new String[]{"pchic", "Promoter-capture Hi-C, blood (Javierre 2016)"});
         return p;
     }
 
@@ -114,7 +154,8 @@ public class Sce2gLinks {
         for (CellType c : all) {
             boolean keep;
             switch (s) {
-                case "all": keep = true; break;
+                case "all": keep = "scE2G".equals(c.source); break;
+                case "pchic": keep = "PCHi-C".equals(c.source); break;
                 case "immune": keep = c.group.equals("PBMC") || c.group.equals("Bone marrow"); break;
                 case "pbmc": keep = c.group.equals("PBMC"); break;
                 case "bm": keep = c.group.equals("Bone marrow"); break;
@@ -143,7 +184,7 @@ public class Sce2gLinks {
             Map<String, List<String[]>> byChr = new LinkedHashMap<>();
             String[] head = null;
             try (BufferedReader br = new BufferedReader(new InputStreamReader(
-                    new GZIPInputStream(new FileInputStream(new File(DIR, ct.file)), 1 << 16), StandardCharsets.UTF_8), 1 << 16)) {
+                    new GZIPInputStream(new FileInputStream(new File(ct.dir == null ? DIR : ct.dir, ct.file)), 1 << 16), StandardCharsets.UTF_8), 1 << 16)) {
                 String line;
                 while ((line = br.readLine()) != null) {
                     if (line.startsWith("#")) continue;
@@ -619,9 +660,7 @@ public class Sce2gLinks {
         Arrays.sort(md);
         Collections.sort(nullDistPool);
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("resource", "scE2G");
-        out.put("citation", citation());
-        out.put("threshold", thresholdText());
+        out.putAll(sourceInfo(cts));
         out.put("build", b38 ? "GRCh38" : "GRCh37");
         out.put("n_snps", nS);
         out.put("n_cell_types", nC);

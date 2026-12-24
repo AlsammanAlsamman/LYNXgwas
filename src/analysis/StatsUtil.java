@@ -70,7 +70,7 @@ public class StatsUtil {
     }
 
     /**
-     * Derives beta = ln(OR) and se = |beta| / z, z = qnorm(1 - p/2), for a GWAS row that reports
+     * Derives beta = ln(OR) and se = |beta| / z, z = -qnorm(p/2), for a GWAS row that reports
      * OR and p-value but not beta/SE directly. Returns null if any input is invalid (OR &lt;= 0,
      * p outside (0,1), non-finite) rather than propagating a bad value.
      */
@@ -78,7 +78,7 @@ public class StatsUtil {
         if (!(or > 0) || !Double.isFinite(or)) return null;
         if (!(pval > 0 && pval < 1) || !Double.isFinite(pval)) return null;
         double beta = Math.log(or);
-        double z = qnorm(1.0 - pval / 2.0);
+        double z = -qnorm(pval / 2.0); // lower tail: 1 - p/2 rounds to 1 below p = 2.2e-16
         if (!Double.isFinite(z) || z == 0) return null;
         double se = Math.abs(beta) / z;
         if (!Double.isFinite(se) || se <= 0) return null;

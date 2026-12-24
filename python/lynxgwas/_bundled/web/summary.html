@@ -954,7 +954,7 @@ function renderSce(d) {
     sub('Credible-set SNPs in elements', csBox),
     sub('Every lead SNP', snpBox),
     h('p', { class: 'muted', style: 'font-size:0.78rem;margin-top:0.8rem' },
-      'Method: elements = scE2G_multiome element-gene links with ' + (d.threshold || 'E2G.Score.qnorm ≥ 0.177') + ', ' + d.build + '. A lead SNP is inside an element when start < position ≤ end. '
+      'Method: elements = ' + (d.resource === 'PCHi-C' ? 'promoter-capture Hi-C other-end fragments (Javierre et al. 2016) linked to the baited promoters' : d.resource && d.resource.indexOf('PCHi-C') >= 0 ? 'scE2G_multiome element-gene links and promoter-capture Hi-C links' : 'scE2G_multiome element-gene links') + ' with ' + (d.threshold || 'E2G.Score.qnorm ≥ 0.177') + ', ' + d.build + '. A lead SNP is inside an element when start < position ≤ end. '
       + 'Null: ' + d.n_null.toLocaleString() + ' sets of ' + d.null_method + '; one-sided empirical p = (1 + #random sets ≥ observed) / (1 + sets); q by Benjamini–Hochberg across cell types. '
       + 'MHC loci are excluded. Data: ' + (d.citation || 'scE2G')));
 }

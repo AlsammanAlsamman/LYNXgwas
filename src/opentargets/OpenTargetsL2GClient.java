@@ -72,6 +72,76 @@ public class OpenTargetsL2GClient {
 
     /** Looks up the most likely causal gene(s) for this rsID's locus. Empty gene list, not null/error,
      *  when Open Targets has no data for it (including any genuinely novel locus). */
+    // ── Offline pack (scripts/packs/build_opentargets_pack.py): the same answers from one pinned release ──
+    public static final String PACK_RELEASE = "26.09";
+    public static final File PACK_L2G = new File("resources/opentargets/ot_l2g_" + PACK_RELEASE + ".tsv.gz");
+    public static final File PACK_E2G = new File("resources/opentargets/ot_e2g_" + PACK_RELEASE + ".tsv.gz");
+
+    public static boolean packAvailable() {
+        return PACK_L2G.isFile() && new File(PACK_L2G.getPath() + ".tbi").isFile();
+    }
+
+    /** The top SNP's L2G genes and enhancer-gene links from the pack, by GRCh38 position (the caller lifts GRCh37).
+     *  When several alleles sit there, the one in the most credible sets is reported. No network. */
+    public Result lookupPack(String chr, long p38, String rsid) throws IOException {
+        Result r = new Result();
+        r.rsid = rsid;
+        String c = chr.replace("chr", "");
+        if (p38 <= 0) return r;
+        htsjdk.tribble.readers.TabixReader tr = new htsjdk.tribble.readers.TabixReader(PACK_L2G.getAbsolutePath());
+        try {
+            htsjdk.tribble.readers.TabixReader.Iterator it = tr.query(c + ":" + p38 + "-" + p38);
+            String line, best = null;
+            int bestN = -1;
+            while (it != null && (line = it.next()) != null) {
+                String[] f = line.split("\t", -1);
+                int n = Integer.parseInt(f[4]);
+                if (n > bestN) { bestN = n; best = line; }
+            }
+            if (best != null) {
+                String[] f = best.split("\t", -1);
+                r.variantId = f[0] + "_" + f[1] + "_" + f[2] + "_" + f[3];
+                r.credibleSetCount = bestN;
+                for (String g : f[5].split(";")) {
+                    String[] x = g.split(":");
+                    if (x.length < 3) continue;
+                    GenePrediction gp = new GenePrediction();
+                    gp.gene = x[0];
+                    gp.maxScore = Double.parseDouble(x[1]);
+                    gp.supportingStudies = Integer.parseInt(x[2]);
+                    r.genes.add(gp);
+                }
+            }
+        } finally {
+            tr.close();
+        }
+        if (PACK_E2G.isFile() && new File(PACK_E2G.getPath() + ".tbi").isFile()) {
+            htsjdk.tribble.readers.TabixReader te = new htsjdk.tribble.readers.TabixReader(PACK_E2G.getAbsolutePath());
+            try {
+                htsjdk.tribble.readers.TabixReader.Iterator it = te.query(c + ":" + p38 + "-" + p38);
+                Map<String, EnhancerGenePrediction> byGene = new LinkedHashMap<>();
+                String line;
+                while (it != null && (line = it.next()) != null) {
+                    String[] f = line.split("\t", -1);   // chr start end gene score biosample distance_to_tss pmid
+                    EnhancerEvidence ev = new EnhancerEvidence();
+                    ev.score = Double.parseDouble(f[4]);
+                    ev.biosample = f[5];
+                    try { ev.distanceToTss = Integer.parseInt(f[6]); } catch (NumberFormatException ignored) {}
+                    ev.pmid = f.length > 7 && !f[7].isEmpty() ? f[7] : null;
+                    EnhancerGenePrediction egp = byGene.computeIfAbsent(f[3], k -> { EnhancerGenePrediction g = new EnhancerGenePrediction(); g.gene = k; return g; });
+                    if (ev.score > egp.maxScore) egp.maxScore = ev.score;
+                    egp.evidence.add(ev);
+                }
+                r.enhancerGenes = new ArrayList<>(byGene.values());
+                for (EnhancerGenePrediction egp : r.enhancerGenes) egp.evidence.sort((a, b) -> Double.compare(b.score, a.score));
+                r.enhancerGenes.sort((a, b) -> Double.compare(b.maxScore, a.maxScore));
+            } finally {
+                te.close();
+            }
+        }
+        return r;
+    }
+
     public Result lookup(String rsid) throws IOException, InterruptedException {
         String cached = readCache(rsid);
         if (cached != null) return parseCache(rsid, cached);

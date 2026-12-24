@@ -43,7 +43,7 @@ public class RegulatoryPeakIndex {
     // project's disease key the same best-effort way GeneConstellationBuilder.diseaseGroupOf already
     // does (substring before the project id's first '-', else "ungrouped") before looking it up here.
     // A disease key with no entry (including "ungrouped") means "no regulatory data" — empty, not
-    // an error — since this table only covers the 30-dataset/6-disease validation corpus by design.
+    // an error — since this table only covers the 35-dataset/7-disease validation corpus by design.
     public static final Map<String, String> DISEASE_TO_EID;
     public static final Map<String, String> EID_TO_TISSUE;
     /** The three histone marks downloaded for every mapped tissue, in the order tracks are shown. */
@@ -57,6 +57,7 @@ public class RegulatoryPeakIndex {
         d2e.put("cad", "E065");
         d2e.put("ra",  "E034");
         d2e.put("ibd", "E106");
+        d2e.put("sle", "E032");
         d2e.put("sarco", "E096");
         DISEASE_TO_EID = Collections.unmodifiableMap(d2e);
 
@@ -66,6 +67,7 @@ public class RegulatoryPeakIndex {
         e2t.put("E065", "Aorta");
         e2t.put("E034", "Primary T cells, peripheral blood");
         e2t.put("E106", "Sigmoid colon");
+        e2t.put("E032", "Primary B cells from peripheral blood");
         e2t.put("E096", "Lung");
         EID_TO_TISSUE = Collections.unmodifiableMap(e2t);
     }
@@ -96,6 +98,7 @@ public class RegulatoryPeakIndex {
         if (n.contains("coronary")) return "cad";
         if (n.contains("rheumatoid")) return "ra";
         if (n.contains("inflammatory bowel") || n.contains("crohn") || n.contains("ulcerative colitis")) return "ibd";
+        if (n.contains("lupus") || n.equals("sle")) return "sle";
         if (n.contains("sarcoid")) return "sarco";
         return "";
     }

@@ -20,6 +20,8 @@ javac -encoding UTF-8 -d bin -cp "bin%LIBCP%" ^
   tests\LdCalculatorTest.java ^
   tests\GffParserTest.java ^
   tests\GwasQcTest.java ^
+  tests\MetaAnalysisTest.java ^
+  tests\SampleOverlapTest.java ^
   tests\GlobalConfigTest.java ^
   tests\SharedStorageResolverTest.java ^
   tests\SnakemakeSubmitterTest.java ^
@@ -78,6 +80,12 @@ if %ERRORLEVEL% neq 0 set FAILED=1
 echo.
 echo --- GwasQcTest ---
 java -cp "bin%LIBCP%" GwasQcTest
+if %ERRORLEVEL% neq 0 set FAILED=1
+echo --- MetaAnalysisTest ---
+java -cp "bin%LIBCP%" MetaAnalysisTest
+if %ERRORLEVEL% neq 0 set FAILED=1
+echo --- SampleOverlapTest ---
+java -cp "bin%LIBCP%" SampleOverlapTest
 if %ERRORLEVEL% neq 0 set FAILED=1
 
 echo.

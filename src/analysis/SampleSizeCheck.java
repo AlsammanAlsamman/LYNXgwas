@@ -11,7 +11,7 @@ import java.util.zip.GZIPInputStream;
  * outcome (BOLT-LMM and other biobank GWAS) SE^2 ~ P(1-P) / (2 N p(1-p)), with P the case fraction; for a
  * standardised quantitative trait SE^2 ~ 1 / (2 N p(1-p)). The median over common SNPs (MAF >= 5%, MHC excluded)
  * gives the implied N. Allele frequencies come from the file when it has them, else from the 1000 Genomes
- * European MAF of the LD-score SNPs; with a per-SNP N column each SNP is compared with its own N. Imputation
+ * MAF of the LD-score SNPs of the project ancestry (EUR unless set); with a per-SNP N column each SNP is compared with its own N. Imputation
  * quality makes the implied N slightly smaller than the true one; ratios are calibrated for it (CALIBRATION) and
  * only differences beyond the tolerance are reported. A mismatch is corrected by setting an effective sample size
  * (Config.nEffective), which every analysis then uses with a sample prevalence of 0.5; the case and control counts,
@@ -56,7 +56,7 @@ public final class SampleSizeCheck {
 
     /** Runs the check, writes sample_size_check.json and returns its JSON. */
     public static String run(Config cfg, File ldDir) throws IOException {
-        // reference allele frequencies (1000 Genomes EUR) of the LD-score SNPs, keyed by chr * 1e10 + pos
+        // reference allele frequencies (1000 Genomes, the ancestry of ldDir) of the LD-score SNPs, keyed by chr * 1e10 + pos
         Map<Long, Double> refMaf = new HashMap<>(1 << 21);
         if (new File(ldDir, "1.l2.ldscore.gz").isFile()) {
             for (int c = 1; c <= 22; c++) {
@@ -78,7 +78,9 @@ public final class SampleSizeCheck {
         boolean or = "OR".equalsIgnoreCase(cfg.effectType);
         List<Double> invVar = new ArrayList<>();      // 1 / (SE^2 * p(1-p)) per SNP
         List<Double> perSnpN = new ArrayList<>(), perSnpRatio = new ArrayList<>();   // N column; information / N per SNP
-        String freqSource = "";
+        String freqSource;
+        long nFreqFile = 0, nFreqRef = 0;
+        boolean iFcfg = false;
         long rows = 0;
         try (BufferedReader br = gwasio.GwasFiles.open(gwas)) {
             String header = br.readLine();
@@ -91,9 +93,9 @@ public final class SampleSizeCheck {
             int iSe = cfg.colSe.isEmpty() ? -1 : h.indexOf(cfg.colSe);
             int iN = cfg.colN.isEmpty() ? -1 : h.indexOf(cfg.colN);
             int iF = cfg.colMaf.isEmpty() ? -1 : h.indexOf(cfg.colMaf);
+            iFcfg = iF >= 0;
             if (iChr < 0 || iPos < 0) throw new IOException("Chromosome/position columns not found in the GWAS file header");
             if (iBeta < 0 && iOr < 0) throw new IOException("The file has no effect-size column, so its standard errors cannot be checked");
-            freqSource = iF >= 0 ? "the file's allele-frequency column (" + cfg.colMaf + ")" : "1000 Genomes European MAF (LD-score SNPs)";
             if (iF < 0 && refMaf.isEmpty()) throw new IOException("No allele frequencies: the file has none and the LD scores were not found");
             String line;
             while ((line = br.readLine()) != null) {
@@ -107,7 +109,8 @@ public final class SampleSizeCheck {
                 try { c = Integer.parseInt(cs); pos = Long.parseLong(f[iPos].trim()); } catch (NumberFormatException e) { continue; }
                 if (c < 1 || c > 22 || MhcRegion.contains(String.valueOf(c), pos, cfg.genomeBuild)) continue;   // MHC out
                 double p = iF >= 0 ? parse(f, iF) : Double.NaN;
-                if (!(p > 0 && p < 1)) p = refMaf.getOrDefault(c * 10_000_000_000L + pos, Double.NaN);   // empty column: reference
+                boolean fromFile = p > 0 && p < 1;
+                if (!fromFile) p = refMaf.getOrDefault(c * 10_000_000_000L + pos, Double.NaN);   // empty column: reference
                 if (Double.isNaN(p)) continue;
                 double maf = Math.min(p, 1 - p);
                 if (maf < 0.05) continue;
@@ -121,9 +124,17 @@ public final class SampleSizeCheck {
                 if (!(se > 0) || Double.isInfinite(se)) continue;
                 double iv = 1.0 / (se * se * maf * (1 - maf));
                 invVar.add(iv);
+                if (fromFile) nFreqFile++; else nFreqRef++;
                 if (iN >= 0) { double n = parse(f, iN); if (n > 0) { perSnpN.add(n); perSnpRatio.add(iv / n); } }
             }
         }
+        // name the frequencies actually used: a configured but empty column falls back to the reference for every SNP
+        String refLabel = "1000 Genomes " + (cfg.ancestry == null || cfg.ancestry.isEmpty() ? "EUR" : cfg.ancestry)
+            + " MAF (LD-score SNPs)";
+        if (nFreqRef == 0) freqSource = "the file's allele-frequency column (" + cfg.colMaf + ")";
+        else if (nFreqFile == 0) freqSource = refLabel + (iFcfg ? "; the file's column " + cfg.colMaf + " is empty" : "");
+        else freqSource = "the file's allele-frequency column (" + cfg.colMaf + "), " + refLabel + " where it is empty ("
+            + nFreqRef + " of " + (nFreqFile + nFreqRef) + " SNPs)";
         if (invVar.size() < MIN_SNPS)
             throw new IOException("Only " + invVar.size() + " common SNPs with a standard error and an allele frequency (need "
                 + MIN_SNPS + ")");

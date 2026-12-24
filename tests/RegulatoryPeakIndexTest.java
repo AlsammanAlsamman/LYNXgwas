@@ -92,7 +92,11 @@ public class RegulatoryPeakIndexTest {
             failures += check("short code as disease name maps too",
                 "E073".equals(RegulatoryPeakIndex.resolveEid("u-3f9a1c", "SCZ")));
             failures += check("unmapped disease name falls back to the id prefix",
-                "E065".equals(RegulatoryPeakIndex.resolveEid("cad-src-x", "Lupus")));
+                "E065".equals(RegulatoryPeakIndex.resolveEid("cad-src-x", "Asthma")));
+            failures += check("lupus maps to primary B cells (E032), by name and by id prefix",
+                "E032".equals(RegulatoryPeakIndex.resolveEid("u-3f9a1c", "Systemic lupus erythematosus"))
+                && "E032".equals(RegulatoryPeakIndex.resolveEid("sle-src-bentham2015"))
+                && "E032".equals(RegulatoryPeakIndex.resolveEid("meta-demo-sle", "sle")));
             failures += check("no disease name, random id: no tissue",
                 RegulatoryPeakIndex.resolveEid("u-3f9a1c", "") == null);
 

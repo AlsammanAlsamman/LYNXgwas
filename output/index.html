@@ -379,6 +379,12 @@ table.gsearch-table a.gsearch-open:hover { background: #0b5a46; }
     <button class="btn btn-secondary" onclick="openSusiex()">
       SuSiEx
     </button>
+    <button class="btn btn-secondary" onclick="openMetaAnalysis()" title="Combine datasets into a new project: inverse-variance or sample-size weighted (METAL schemes), or MR-MEGA">
+      Meta-analysis
+    </button>
+    <button class="btn btn-secondary" onclick="openSampleOverlap()" title="Matrix of sample sharing between datasets, from the correlation of null Z scores, within and across diseases">
+      Sample overlap
+    </button>
     <button class="btn btn-secondary" onclick="openGlobalSearch()">
       Search
     </button>
@@ -391,7 +397,7 @@ table.gsearch-table a.gsearch-open:hover { background: #0b5a46; }
     <button class="btn btn-secondary" onclick="packOpenExport()" title="Pack one or more projects, with their results, into one .zip">
       Export
     </button>
-    <button class="btn btn-secondary" onclick="exdataShow()" title="Download the article's 30 example datasets (results only) from Zenodo">
+    <button class="btn btn-secondary" onclick="exdataShow()" title="Download the article's 35 example datasets (results only) from Zenodo">
       Example data
     </button>
     <button class="btn btn-primary" id="btn-new" onclick="newProject()">
@@ -606,7 +612,7 @@ function render() {
       + (p.results_only ? '' : '<button class="btn btn-secondary" onclick="reprocess(\'' + esc(p.id) + '\')" title="Reprocess">Reprocess</button>')
       + '<button class="btn btn-secondary" onclick="exportExcel(\'' + esc(p.id) + '\')" title="Export Excel">Excel</button>'
       + '<button class="btn btn-secondary" style="background:#d1fae5;color:#065f46" onclick="openProjectAnalysis(\'' + esc(p.id) + '\')" title="Build analysis base artifacts">Analyze</button>'
-      + (p.results_only ? '' : '<button class="btn btn-secondary" onclick="openGwasQc(\'' + esc(p.id) + '\')" title="Genomic inflation / confounding triage">QC</button>')
+      + (p.results_only ? '' : '<button class="btn btn-secondary" onclick="openGwasQc(\'' + esc(p.id) + '\')" title="QQ plot and genomic inflation (lambda GC)">QC</button>')
       + '<button class="btn btn-secondary" onclick="openEvidence(\'' + esc(p.id) + '\')" title="Attach gene-level evidence data (PPI, expression, etc.)">Evidence</button>'
       + '<button class="btn btn-danger" style="padding:0.2rem 0.6rem;font-size:0.75rem" onclick="deleteProject(\'' + esc(p.id) + '\')" title="Delete project">Delete</button>'
       + '</td></tr>';
@@ -1056,8 +1062,10 @@ async function wizSubmit() {
       body: JSON.stringify({id: id})
     });
 
+    var created = wiz.mode === 'create';
     wizClose();
-    loadProjects();
+    await loadProjects();
+    if (created) overlapOfferNew(id);
   } catch (e) {
     alert('Error: ' + e.message);
   }
@@ -2122,6 +2130,329 @@ function gcTitle() {
   return 'Compare datasets — cross-dataset run';
 }
 
+// ── Meta-analysis: several datasets into one new project (METAL-type IVW or sample size, MR-MEGA) ──
+var metaPollTimer = null;
+async function openMetaAnalysis() {
+  var overlay = document.getElementById('meta-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'meta-overlay';
+    overlay.className = 'wizard-overlay';
+    overlay.innerHTML = '<div class="wizard-box" style="max-width:620px;width:92vw" id="meta-box"></div>';
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) closeMetaAnalysis(); });
+    document.body.appendChild(overlay);
+  }
+  var box = document.getElementById('meta-box');
+  box.innerHTML = '<h3>Meta-analysis</h3><div style="color:#666;font-size:0.85rem">Loading the datasets…</div>';
+  overlay.classList.add('open');
+  var projects = [];
+  try { projects = await (await fetch(API + '/api/projects')).json(); } catch (e) {}
+  var rows = projects.filter(function (p) { return !p.results_only; }).map(function (p) {
+    return '<label style="display:flex;gap:0.5rem;align-items:center;font-size:0.85rem;padding:0.15rem 0">'
+      + '<input type="checkbox" class="meta-ds" value="' + esc(p.id) + '"> ' + esc(p.name || p.id)
+      + '<span style="color:#94a3b8;font-size:0.75rem">' + esc(p.description || '') + '</span></label>';
+  }).join('');
+  box.innerHTML = '<h3>Meta-analysis</h3>'
+    + '<p style="color:#666;font-size:0.8rem;margin:0.25rem 0 0.75rem">Combines the summary statistics of the chosen datasets into a new project, '
+    + 'which you then process like any dataset. Alleles are aligned across datasets; datasets in GRCh37 are lifted when any is in GRCh38. '
+    + 'Datasets that share samples are detected from the correlation of their null Z scores and refused unless you confirm.</p>'
+    + '<div style="max-height:240px;overflow:auto;border:1px solid #e2e8f0;border-radius:6px;padding:0.4rem 0.6rem;margin-bottom:0.75rem">' + (rows || '<i>No datasets with summary statistics.</i>') + '</div>'
+    + '<div style="display:grid;grid-template-columns:auto 1fr;gap:0.45rem 0.75rem;align-items:center;font-size:0.85rem">'
+    + '<label for="meta-method">Method</label><select id="meta-method">'
+    + '<option value="ivw">Inverse-variance, fixed effect (METAL, SCHEME STDERR)</option>'
+    + '<option value="samplesize">Sample-size weighted Z (METAL, SCHEME SAMPLESIZE)</option>'
+    + '<option value="mrmega">MR-MEGA, multi-ancestry meta-regression (needs EAF; 4+ datasets)</option></select>'
+    + '<label for="meta-gc">Genomic control</label><label style="font-size:0.8rem"><input type="checkbox" id="meta-gc"> correct each dataset by its λGC when above 1</label>'
+    + '<label for="meta-name">New project</label><input id="meta-name" type="text" placeholder="e.g. t2d-meta-ivw" style="padding:0.35rem;border:1px solid #cbd5e1;border-radius:6px">'
+    + '</div><div id="meta-status" style="margin-top:0.75rem;font-size:0.82rem"></div>'
+    + '<div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:0.9rem">'
+    + '<button class="btn btn-secondary" onclick="closeMetaAnalysis()">Close</button>'
+    + '<button class="btn btn-primary" id="meta-run" onclick="runMetaAnalysis(false)">Run</button></div>';
+}
+
+function closeMetaAnalysis() {
+  var o = document.getElementById('meta-overlay');
+  if (o) o.classList.remove('open');
+  if (metaPollTimer) { clearInterval(metaPollTimer); metaPollTimer = null; }
+}
+
+async function runMetaAnalysis(allowOverlap) {
+  var ids = Array.prototype.map.call(document.querySelectorAll('.meta-ds:checked'), function (c) { return c.value; });
+  var st = document.getElementById('meta-status');
+  if (ids.length < 2) { st.innerHTML = '<span style="color:#dc2626">Choose at least two datasets.</span>'; return; }
+  var body = { ids: ids, method: document.getElementById('meta-method').value, gc: document.getElementById('meta-gc').checked,
+               name: document.getElementById('meta-name').value, allow_overlap: !!allowOverlap };
+  document.getElementById('meta-run').disabled = true;
+  st.innerHTML = 'Starting…';
+  try {
+    var resp = await fetch(API + '/api/meta-analysis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var d = await resp.json();
+    if (!resp.ok) { st.innerHTML = '<span style="color:#dc2626">' + esc(d.error || 'Failed') + '</span>'; document.getElementById('meta-run').disabled = false; return; }
+    metaPollTimer = setInterval(function () { pollMetaAnalysis(d.job); }, 2000);
+  } catch (e) {
+    st.innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>';
+    document.getElementById('meta-run').disabled = false;
+  }
+}
+
+async function pollMetaAnalysis(job) {
+  var st = document.getElementById('meta-status');
+  try {
+    var d = await (await fetch(API + '/api/meta-analysis?job=' + encodeURIComponent(job))).json();
+    var last = (d.log || []).slice(-3).map(esc).join('<br>');
+    if (d.state === 'running') { st.innerHTML = '<div style="color:#475569">Running… <br>' + last + '</div>'; return; }
+    clearInterval(metaPollTimer); metaPollTimer = null;
+    document.getElementById('meta-run').disabled = false;
+    if (d.state === 'error') {
+      var overlap = d.report && d.report.overlapping && d.report.overlapping.length;
+      st.innerHTML = '<div style="background:#fef2f2;color:#991b1b;padding:0.5rem 0.7rem;border-radius:6px">' + esc(d.error || 'Failed') + '</div>'
+        + (overlap ? '<div style="margin-top:0.4rem"><button class="btn btn-secondary" onclick="runMetaAnalysis(true)">Run anyway</button></div>' : '');
+      return;
+    }
+    var r = d.report || {};
+    st.innerHTML = '<div style="background:#ecfdf5;color:#065f46;padding:0.5rem 0.7rem;border-radius:6px">Done: project <b>' + esc(d.project_id) + '</b>, '
+      + (r.written || 0).toLocaleString() + ' variants (' + esc(r.build || '') + (r.lifted && r.lifted.length ? '; lifted: ' + esc(r.lifted.join(', ')) : '') + ').</div>'
+      + '<div style="margin-top:0.5rem;display:flex;gap:0.5rem"><button class="btn btn-primary" onclick="processMetaProject(\'' + esc(d.project_id) + '\')">Identify loci and process</button></div>';
+    loadProjects();
+  } catch (e) {}
+}
+
+// a new project first needs its loci: the usual loci dialog identifies them and then processes the project
+function processMetaProject(id) {
+  closeMetaAnalysis();
+  lociOpen(id);
+}
+
+// ── Sample overlap: matrix of null-Z correlations between datasets (/api/sample-overlap) ──
+var overlapState = { data: null, scope: 'within', poll: null, focus: '' };
+
+function overlapOverlay() {
+  var o = document.getElementById('overlap-overlay');
+  if (!o) {
+    o = document.createElement('div');
+    o.id = 'overlap-overlay';
+    o.className = 'wizard-overlay';
+    o.innerHTML = '<div class="wizard-box" style="max-width:980px;width:95vw" id="overlap-box"></div>';
+    o.addEventListener('click', function (e) { if (e.target === o) closeSampleOverlap(); });
+    document.body.appendChild(o);
+  }
+  return o;
+}
+
+function closeSampleOverlap() {
+  var o = document.getElementById('overlap-overlay');
+  if (o) o.classList.remove('open');
+  if (overlapState.poll) { clearInterval(overlapState.poll); overlapState.poll = null; }
+  var t = document.getElementById('overlap-tip'); if (t) t.style.display = 'none';
+}
+
+async function overlapFetch() {
+  overlapState.data = await (await fetch(API + '/api/sample-overlap')).json();
+  return overlapState.data;
+}
+
+function overlapName(id) {
+  var p = (projects || []).find(function (x) { return x.id === id; });
+  return p && p.name ? p.name : id;
+}
+
+// datasets in disease order, then by id
+function overlapSorted(d) {
+  return d.datasets.slice().sort(function (a, b) { return a.disease === b.disease ? (a.id < b.id ? -1 : 1) : (a.disease < b.disease ? -1 : 1); });
+}
+
+async function openSampleOverlap() {
+  var o = overlapOverlay();
+  overlapState.focus = '';
+  document.getElementById('overlap-box').innerHTML = '<h3>Sample overlap</h3><div style="color:#666;font-size:0.85rem">Loading…</div>';
+  o.classList.add('open');
+  try { await overlapFetch(); } catch (e) { document.getElementById('overlap-box').innerHTML = '<h3>Sample overlap</h3><div style="color:#dc2626">' + esc(e.message) + '</div>'; return; }
+  overlapRender();
+  if (overlapState.data.running_job) overlapWatch(overlapState.data.running_job);
+}
+
+// one shade of teal from r = 0 (light) to r >= 0.5 (dark); untested cells stay empty
+function overlapColor(r) {
+  var t = Math.max(0, Math.min(1, r / 0.5));
+  var a = [236, 246, 245], b = [15, 94, 89];
+  return 'rgb(' + a.map(function (v, i) { return Math.round(v + (b[i] - v) * t); }).join(',') + ')';
+}
+
+function overlapRender() {
+  var d = overlapState.data, box = document.getElementById('overlap-box');
+  var ds = overlapSorted(d);
+  var byPair = {};
+  d.pairs.forEach(function (p) { byPair[p.a + '|' + p.b] = p; byPair[p.b + '|' + p.a] = p; });
+  var diseases = [];
+  ds.forEach(function (x) { if (diseases.indexOf(x.disease) < 0) diseases.push(x.disease); });
+
+  var checks = diseases.map(function (dis) {
+    var items = ds.filter(function (x) { return x.disease === dis; }).map(function (x) {
+      return '<label style="display:inline-flex;gap:0.3rem;align-items:center;margin:0 0.8rem 0.2rem 0;font-size:0.8rem">'
+        + '<input type="checkbox" class="ov-ds" value="' + escAttr(x.id) + '" checked> ' + esc(overlapName(x.id)) + '</label>';
+    }).join('');
+    return '<div style="margin-bottom:0.3rem"><b style="font-size:0.78rem;color:#334155">' + esc(dis) + '</b> '
+      + '<a href="#" style="font-size:0.72rem" onclick="overlapToggleGroup(\'' + escAttr(dis) + '\');return false">all / none</a><br>' + items + '</div>';
+  }).join('');
+
+  var n = ds.length, cell = n <= 12 ? 34 : n <= 24 ? 24 : 16, lab = 150;
+  var svg = '';
+  if (n >= 2) {
+    var W = lab + n * cell + 90, H = lab + n * cell + 8;   // room for the slanted column labels
+    svg = '<svg id="overlap-svg" width="' + W + '" height="' + H + '" style="font-family:inherit;display:block">';
+    ds.forEach(function (x, i) {
+      var y = lab + i * cell + cell / 2;
+      svg += '<text x="' + (lab - 6) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#334155">' + esc(overlapName(x.id)) + '</text>';
+      svg += '<text transform="translate(' + (lab + i * cell + cell / 2 + 4) + ',' + (lab - 6) + ') rotate(-60)" font-size="11" fill="#334155">' + esc(overlapName(x.id)) + '</text>';
+    });
+    ds.forEach(function (a, i) {
+      ds.forEach(function (b, j) {
+        var x = lab + j * cell, y = lab + i * cell;
+        if (i === j) { svg += '<rect x="' + (x + 1) + '" y="' + (y + 1) + '" width="' + (cell - 2) + '" height="' + (cell - 2) + '" rx="3" fill="#e2e8f0"/>'; return; }
+        var p = byPair[a.id + '|' + b.id];
+        if (!p) { svg += '<rect x="' + (x + 1) + '" y="' + (y + 1) + '" width="' + (cell - 2) + '" height="' + (cell - 2) + '" rx="3" fill="#ffffff" stroke="#e2e8f0"/>'; return; }
+        var fill = p.r == null ? '#f1f5f9' : overlapColor(p.r);
+        svg += '<rect class="ov-cell" data-a="' + escAttr(a.id) + '" data-b="' + escAttr(b.id) + '" x="' + (x + 1) + '" y="' + (y + 1) + '" width="' + (cell - 2) + '" height="' + (cell - 2) + '" rx="3" fill="' + fill + '"'
+          + (p.flagged ? ' stroke="#b45309" stroke-width="2"' : '') + (p.current ? '' : ' stroke-dasharray="3 2" stroke="#64748b"') + '/>';
+        if (cell >= 24 && p.r != null)
+          svg += '<text x="' + (x + cell / 2) + '" y="' + (y + cell / 2 + 4) + '" text-anchor="middle" font-size="' + (cell >= 34 ? 10 : 8) + '" pointer-events="none" fill="' + (p.r > 0.25 ? '#ffffff' : '#0f172a') + '">' + p.r.toFixed(2).replace(/^0/, '').replace(/^-0/, '-') + '</text>';
+      });
+    });
+    // disease blocks
+    var start = 0;
+    diseases.forEach(function (dis) {
+      var k = ds.filter(function (x) { return x.disease === dis; }).length;
+      svg += '<rect x="' + (lab + start * cell) + '" y="' + (lab + start * cell) + '" width="' + (k * cell) + '" height="' + (k * cell) + '" fill="none" stroke="#0f172a" stroke-width="1.5" rx="4"/>';
+      start += k;
+    });
+    svg += '</svg>';
+  }
+
+  var flagged = d.pairs.filter(function (p) { return p.flagged; });
+  var flagList = flagged.length
+    ? '<div style="font-size:0.8rem;margin-top:0.5rem"><b>Pairs above ' + d.flag + ':</b> ' + flagged.map(function (p) {
+        return esc(overlapName(p.a)) + ' / ' + esc(overlapName(p.b)) + ' (' + p.r.toFixed(2) + ')'; }).join('; ') + '</div>'
+    : '';
+
+  box.innerHTML = '<h3>Sample overlap</h3>'
+    + '<p style="color:#666;font-size:0.8rem;margin:0.25rem 0 0.6rem">Datasets that share samples have correlated Z scores at SNPs with no effect. '
+    + 'For each pair, the correlation of Z on the HapMap3 SNPs with |Z| &lt; ' + d.null_z + ' in both estimates the share of samples in common '
+    + '(for case–control studies of one disease). Above ' + d.flag + ', the pair should not be counted as two independent studies: '
+    + 'the meta-analysis refuses it, and agreement between the two is not replication. Each dataset is read once; later tests reuse it.</p>'
+    + '<div style="display:flex;gap:1rem;flex-wrap:wrap;align-items:flex-start">'
+    + '<div style="flex:1 1 280px;min-width:260px">'
+    + '<div style="display:flex;gap:0.4rem;margin-bottom:0.5rem;font-size:0.82rem">'
+    + '<label><input type="radio" name="ov-scope" value="within"' + (overlapState.scope === 'within' ? ' checked' : '') + ' onchange="overlapState.scope=this.value"> Within each disease</label>'
+    + '<label><input type="radio" name="ov-scope" value="all"' + (overlapState.scope === 'all' ? ' checked' : '') + ' onchange="overlapState.scope=this.value"> All pairs (also across diseases)</label></div>'
+    + '<div style="max-height:260px;overflow:auto;border:1px solid #e2e8f0;border-radius:6px;padding:0.4rem 0.6rem">' + (checks || '<i>No datasets with summary statistics.</i>') + '</div>'
+    + '<div id="overlap-status" style="margin-top:0.6rem;font-size:0.82rem"></div>'
+    + '<div style="display:flex;gap:0.5rem;margin-top:0.6rem"><button class="btn btn-primary" id="overlap-run" onclick="overlapRun()">Test chosen datasets</button>'
+    + '<button class="btn btn-secondary" onclick="closeSampleOverlap()">Close</button></div>'
+    + flagList + '</div>'
+    + '<div style="flex:2 1 420px;overflow:auto;max-height:70vh">' + (svg || '<i style="font-size:0.85rem;color:#64748b">Add at least two datasets.</i>')
+    + '<div style="display:flex;gap:0.9rem;align-items:center;font-size:0.74rem;color:#475569;margin-top:0.4rem;flex-wrap:wrap">'
+    + '<span>r</span><span style="display:inline-block;width:110px;height:10px;border-radius:3px;background:linear-gradient(90deg,' + overlapColor(0) + ',' + overlapColor(0.5) + ')"></span><span>0 → 0.5+</span>'
+    + '<span><span style="display:inline-block;width:12px;height:12px;border:2px solid #b45309;border-radius:3px;vertical-align:middle"></span> above ' + d.flag + '</span>'
+    + '<span><span style="display:inline-block;width:12px;height:12px;border:1px dashed #64748b;border-radius:3px;vertical-align:middle"></span> dataset changed since the test</span>'
+    + '<span><span style="display:inline-block;width:12px;height:12px;border:1px solid #e2e8f0;border-radius:3px;vertical-align:middle"></span> not tested</span>'
+    + '<span>outlined: one disease</span></div></div></div>';
+
+  var tip = document.getElementById('overlap-tip');
+  if (!tip) {
+    tip = document.createElement('div'); tip.id = 'overlap-tip';
+    tip.style.cssText = 'position:fixed;z-index:10000;background:#0f172a;color:#fff;font-size:0.75rem;padding:0.4rem 0.55rem;border-radius:6px;pointer-events:none;display:none;max-width:320px';
+    document.body.appendChild(tip);
+  }
+  var s = document.getElementById('overlap-svg');
+  if (s) {
+    s.addEventListener('mousemove', function (e) {
+      var c = e.target.closest ? e.target.closest('.ov-cell') : null;
+      if (!c) { tip.style.display = 'none'; return; }
+      var p = byPair[c.getAttribute('data-a') + '|' + c.getAttribute('data-b')];
+      tip.innerHTML = '<b>' + esc(overlapName(p.a)) + '</b> / <b>' + esc(overlapName(p.b)) + '</b><br>'
+        + (p.r == null ? 'Too few shared null SNPs for an estimate' : 'r = ' + p.r.toFixed(3) + (p.flagged ? ' (shared samples likely)' : ''))
+        + '<br>' + (p.shared || 0).toLocaleString() + ' shared SNPs, ' + (p.null_snps || 0).toLocaleString() + ' null'
+        + '<br>Tested ' + esc(p.date || '') + (p.current ? '' : '<br><i>A dataset changed since: test again</i>');
+      tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; tip.style.display = 'block';
+    });
+    s.addEventListener('mouseleave', function () { tip.style.display = 'none'; });
+  }
+}
+
+function overlapToggleGroup(dis) {
+  var ids = overlapState.data.datasets.filter(function (x) { return x.disease === dis; }).map(function (x) { return x.id; });
+  var boxes = Array.prototype.filter.call(document.querySelectorAll('.ov-ds'), function (c) { return ids.indexOf(c.value) >= 0; });
+  var any = boxes.some(function (c) { return c.checked; });
+  boxes.forEach(function (c) { c.checked = !any; });
+}
+
+async function overlapRun(body) {
+  var st = document.getElementById('overlap-status');
+  if (!body) {
+    var ids = Array.prototype.map.call(document.querySelectorAll('.ov-ds:checked'), function (c) { return c.value; });
+    body = { ids: ids, scope: overlapState.scope };
+  }
+  try {
+    var resp = await fetch(API + '/api/sample-overlap', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var d = await resp.json();
+    if (!resp.ok) { if (st) st.innerHTML = '<span style="color:#dc2626">' + esc(d.error || 'Failed') + '</span>'; return; }
+    overlapWatch(d.job);
+  } catch (e) { if (st) st.innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; }
+}
+
+function overlapWatch(job) {
+  var btn = document.getElementById('overlap-run'); if (btn) btn.disabled = true;
+  if (overlapState.poll) clearInterval(overlapState.poll);
+  overlapState.poll = setInterval(async function () {
+    var st = document.getElementById('overlap-status');
+    try {
+      var d = await (await fetch(API + '/api/sample-overlap?job=' + encodeURIComponent(job))).json();
+      if (d.state === 'running') {
+        if (st) st.innerHTML = '<span style="color:#475569">Testing: ' + d.done + ' of ' + d.total + ' pairs<br>' + (d.log || []).slice(-2).map(esc).join('<br>') + '</span>';
+        return;
+      }
+      clearInterval(overlapState.poll); overlapState.poll = null;
+      await overlapFetch();
+      if (document.getElementById('overlap-overlay') && document.getElementById('overlap-overlay').classList.contains('open')) overlapRender();
+      st = document.getElementById('overlap-status');
+      if (st) st.innerHTML = d.state === 'error'
+        ? '<span style="color:#dc2626">' + esc(d.error || 'Failed') + '</span>'
+        : '<span style="color:#065f46">Done: ' + d.total + ' pair' + (d.total === 1 ? '' : 's') + ' tested.</span>';
+    } catch (e) {}
+  }, 1500);
+}
+
+// After a new dataset is added: offer to test it against the others, those of the same disease ticked
+async function overlapOfferNew(id) {
+  var d;
+  try { d = await overlapFetch(); } catch (e) { return; }
+  var me = d.datasets.find(function (x) { return x.id === id; });
+  var others = overlapSorted(d).filter(function (x) { return x.id !== id; });
+  if (!me || !others.length) return;
+  var o = overlapOverlay();
+  var rows = others.map(function (x) {
+    return '<label style="display:flex;gap:0.4rem;align-items:center;font-size:0.82rem;padding:0.1rem 0">'
+      + '<input type="checkbox" class="ov-new" value="' + escAttr(x.id) + '"' + (x.disease === me.disease ? ' checked' : '') + '> '
+      + esc(overlapName(x.id)) + ' <span style="color:#94a3b8;font-size:0.74rem">' + esc(x.disease) + '</span></label>';
+  }).join('');
+  document.getElementById('overlap-box').innerHTML = '<h3>Test ' + esc(overlapName(id)) + ' for shared samples?</h3>'
+    + '<p style="color:#666;font-size:0.82rem;margin:0.25rem 0 0.6rem">Datasets that share samples are not independent: their agreement is not replication, '
+    + 'and a meta-analysis would count the shared samples twice. The test compares Z scores at SNPs with no effect. '
+    + 'Datasets of the same disease (' + esc(me.disease) + ') are ticked; tick others to test across diseases. You can also run it later from <b>Sample overlap</b> on the home page.</p>'
+    + '<div style="max-height:280px;overflow:auto;border:1px solid #e2e8f0;border-radius:6px;padding:0.4rem 0.6rem">' + rows + '</div>'
+    + '<div id="overlap-status" style="margin-top:0.6rem;font-size:0.82rem"></div>'
+    + '<div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:0.8rem">'
+    + '<button class="btn btn-secondary" onclick="closeSampleOverlap()">Not now</button>'
+    + '<button class="btn btn-primary" id="overlap-run" onclick="overlapRunNew(\'' + escAttr(id) + '\')">Test</button></div>';
+  o.classList.add('open');
+}
+
+async function overlapRunNew(id) {
+  var ids = Array.prototype.map.call(document.querySelectorAll('.ov-new:checked'), function (c) { return c.value; });
+  if (!ids.length) { document.getElementById('overlap-status').innerHTML = '<span style="color:#dc2626">Tick at least one dataset.</span>'; return; }
+  await overlapRun({ ids: ids, focus: id, scope: 'all' });
+}
+
 async function openLocusMatrix(kind) {
   var overlay = document.getElementById('locus-matrix-overlay');
   if (!overlay) {
@@ -2505,7 +2836,7 @@ async function openGwasQc(projectId) {
     overlay = document.createElement('div');
     overlay.id = 'gwas-qc-overlay';
     overlay.className = 'wizard-overlay';
-    overlay.innerHTML = '<div class="wizard-box" style="max-width:520px;width:90vw" id="gwas-qc-box"></div>';
+    overlay.innerHTML = '<div class="wizard-box" style="max-width:640px;width:92vw" id="gwas-qc-box"></div>';
     overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.classList.remove('open'); });
     document.body.appendChild(overlay);
   }
@@ -2539,6 +2870,8 @@ async function renderGwasQc(projectId, ldscIntercept) {
       + '<div><div style="font-size:0.75rem;color:#666">Mean &chi;&sup2;</div>'
       + '<div style="font-size:1.4rem;font-weight:700">' + d.mean_chi2.toFixed(3) + '</div></div>'
       + '</div>'
+      + (d.qq ? gwasQqSvg(d) : '')
+      + gnomadCheckBox(projectId)
       + (d.lambda_flagged ? '<div style="background:#fef2f2;color:#991b1b;padding:0.5rem 0.75rem;border-radius:6px;font-size:0.8rem;margin-bottom:1rem">&lambda;<sub>GC</sub> &gt; 1.1 — possible inflation or confounding. Pair with an LDSC intercept below to check whether it\'s genuine polygenicity.</div>' : '')
       + '<div style="font-size:0.85rem;font-weight:600;margin-bottom:0.4rem">LDSC intercept (optional, enter your own LDSC run\'s result)</div>'
       + '<div style="display:flex;gap:0.5rem;margin-bottom:0.75rem">'
@@ -2555,6 +2888,121 @@ async function renderGwasQc(projectId, ldscIntercept) {
   } catch (e) {
     box.innerHTML = '<h3>GWAS QC</h3><div style="color:#dc2626;margin:1rem 0;font-size:0.85rem">' + esc(e.message) + '</div>';
   }
+}
+
+// QQ plot: observed vs expected -log10 P over every SNP (points already thinned by the server), the 95% band of the
+// expected order statistics, the y = x line and lambda GC over all SNPs.
+function gwasQqSvg(d) {
+  var q = d.qq, W = 560, H = 380, L = 46, R = 12, T = 12, B = 40;
+  var mx = Math.max.apply(null, q.exp.concat(q.band_exp)), my = Math.max(mx, Math.max.apply(null, q.obs));
+  mx = Math.ceil(mx); my = Math.ceil(my);
+  var X = function (v) { return L + (W - L - R) * v / mx; }, Y = function (v) { return H - B - (H - T - B) * v / my; };
+  var band = q.band_exp.map(function (e, i) { return X(e).toFixed(1) + ',' + Y(q.band_hi[i]).toFixed(1); }).join(' ') + ' ' +
+    q.band_exp.slice().reverse().map(function (e, i) { var j = q.band_exp.length - 1 - i; return X(e).toFixed(1) + ',' + Y(q.band_lo[j]).toFixed(1); }).join(' ');
+  var ticks = '', t;
+  var step = function (m) { return m > 30 ? 10 : m > 12 ? 5 : m > 6 ? 2 : 1; };
+  for (t = 0; t <= mx; t += step(mx)) ticks += '<line x1="' + X(t) + '" x2="' + X(t) + '" y1="' + (H - B) + '" y2="' + (H - B + 4) + '" stroke="#64748b"/><text x="' + X(t) + '" y="' + (H - B + 16) + '" text-anchor="middle">' + t + '</text>';
+  for (t = 0; t <= my; t += step(my)) ticks += '<line x1="' + (L - 4) + '" x2="' + L + '" y1="' + Y(t) + '" y2="' + Y(t) + '" stroke="#64748b"/><text x="' + (L - 7) + '" y="' + (Y(t) + 4) + '" text-anchor="end">' + t + '</text>';
+  var pts = q.exp.map(function (e, i) { return '<circle cx="' + X(e).toFixed(1) + '" cy="' + Y(q.obs[i]).toFixed(1) + '" r="2.2"/>'; }).join('');
+  var lam = d.lambda_all != null ? d.lambda_all : d.lambda_gc;
+  return '<div style="font-size:0.85rem;font-weight:600;margin:0.25rem 0">QQ plot (' + q.n.toLocaleString() + ' SNPs)</div>'
+    + '<svg id="gwas-qq-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;background:#fff;border:1px solid #e2e8f0;border-radius:6px" font-family="Arial, sans-serif" font-size="11" fill="#334155">'
+    + '<polygon points="' + band + '" fill="#cbd5e1" fill-opacity="0.6" stroke="none"/>'
+    + '<line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(Math.min(mx, my)) + '" y2="' + Y(Math.min(mx, my)) + '" stroke="#dc2626" stroke-width="1.2"/>'
+    + '<g fill="#1e3a8a">' + pts + '</g>'
+    + '<line x1="' + L + '" y1="' + (H - B) + '" x2="' + (W - R) + '" y2="' + (H - B) + '" stroke="#64748b"/><line x1="' + L + '" y1="' + T + '" x2="' + L + '" y2="' + (H - B) + '" stroke="#64748b"/>' + ticks
+    + '<text x="' + ((L + W - R) / 2) + '" y="' + (H - 6) + '" text-anchor="middle">Expected -log10(P)</text>'
+    + '<text transform="translate(13,' + ((T + H - B) / 2) + ') rotate(-90)" text-anchor="middle">Observed -log10(P)</text>'
+    + '<text x="' + (L + 10) + '" y="' + (T + 14) + '" font-size="12" font-weight="700">\u03bbGC = ' + lam.toFixed(3) + ' (all SNPs)</text>'
+    + '<text x="' + (L + 10) + '" y="' + (T + 29) + '" fill="#64748b">grey band: 95% interval under the null</text></svg>'
+    + '<div style="display:flex;gap:0.5rem;justify-content:flex-end;margin:0.35rem 0 0.9rem"><button class="btn btn-secondary" onclick="downloadGwasQq(\'svg\')">SVG</button><button class="btn btn-secondary" onclick="downloadGwasQq(\'png\')">PNG</button></div>';
+}
+
+function downloadGwasQq(kind) {
+  var svg = document.getElementById('gwas-qq-svg');
+  if (!svg) return;
+  var src = new XMLSerializer().serializeToString(svg);
+  var save = function (blob, name) { var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500); };
+  if (kind === 'svg') return save(new Blob([src], { type: 'image/svg+xml' }), 'qq_plot.svg');
+  var img = new Image(), vb = svg.viewBox.baseVal, k = 3;
+  img.onload = function () {
+    var c = document.createElement('canvas'); c.width = vb.width * k; c.height = vb.height * k;
+    var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    c.toBlob(function (b) { save(b, 'qq_plot.png'); }, 'image/png');
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(src);
+}
+
+// Allele frequencies against gnomAD (offline pack): the dataset's effect-allele frequency vs gnomAD in the project's
+// population, with swapped or flipped alleles counted, and which gnomAD population fits best.
+var GNOMAD_POP_LABEL = { afr: 'African/African American', amr: 'Latino/Admixed American', asj: 'Ashkenazi Jewish', eas: 'East Asian', fin: 'Finnish', nfe: 'Non-Finnish European', oth: 'Other' };
+
+function gnomadCheckBox(projectId) {
+  return '<div id="gnomad-check-box" style="margin:0.25rem 0 1rem;padding:0.6rem 0.75rem;border:1px solid #e2e8f0;border-radius:6px">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem">'
+    + '<div><div style="font-size:0.85rem;font-weight:600">Allele frequencies vs gnomAD</div>'
+    + '<div style="font-size:0.75rem;color:#64748b">Finds swapped alleles, strand flips and an ancestry mismatch (about a minute; offline)</div></div>'
+    + '<button class="btn btn-secondary" onclick="runGnomadCheck(\'' + esc(projectId) + '\')">Compare</button></div></div>';
+}
+
+async function runGnomadCheck(projectId) {
+  var box = document.getElementById('gnomad-check-box');
+  if (!box) return;
+  box.innerHTML = '<div style="font-size:0.85rem;color:#64748b">Comparing with gnomAD…</div>';
+  try {
+    var resp = await fetch(API + '/api/project/' + encodeURIComponent(projectId) + '/gnomad-check');
+    var d = await resp.json();
+    if (!resp.ok || !d.ok) { box.innerHTML = '<div style="font-size:0.85rem;color:#dc2626">' + esc(d.error || 'Failed') + '</div>'; return; }
+    box.innerHTML = gnomadCheckHtml(d);
+  } catch (e) {
+    box.innerHTML = '<div style="font-size:0.85rem;color:#dc2626">' + esc(e.message) + '</div>';
+  }
+}
+
+function gnomadCheckHtml(d) {
+  var pct = function (n) { return d.n_matched ? (100 * n / d.n_matched).toFixed(2) + '%' : '0%'; };
+  var popLab = function (p) { return (GNOMAD_POP_LABEL[p] || p) + ' (' + p + ')'; };
+  var warn = [];
+  if (d.n_swap_suspect / Math.max(1, d.n_matched) > 0.01) warn.push(pct(d.n_swap_suspect) + ' of SNPs look like swapped effect/other alleles');
+  if (d.n_large_diff / Math.max(1, d.n_matched) > 0.05) warn.push(pct(d.n_large_diff) + ' of SNPs differ from gnomAD by more than 0.2');
+  if (d.best_pop && d.best_pop !== d.pop) warn.push('the frequencies fit ' + popLab(d.best_pop) + ' better than the project\'s population, ' + popLab(d.pop));
+  if (d.r != null && d.r < 0.9) warn.push('correlation with gnomAD is low (r = ' + d.r.toFixed(3) + ')');
+  var rows = Object.keys(d.r_by_pop || {}).map(function (p) {
+    var v = d.r_by_pop[p];
+    return '<span style="margin-right:0.6rem' + (p === d.best_pop ? ';font-weight:700' : '') + '">' + p + ' ' + (v == null ? '–' : v.toFixed(3)) + '</span>';
+  }).join('');
+  return '<div style="font-size:0.85rem;font-weight:600;margin-bottom:0.3rem">Allele frequencies vs gnomAD (' + esc(d.release) + ', ' + popLab(d.pop) + ')</div>'
+    + gnomadScatterSvg(d)
+    + '<div style="font-size:0.8rem;line-height:1.5;margin-top:0.4rem">'
+    + d.n_matched.toLocaleString() + ' SNPs matched (of ' + d.n_with_freq.toLocaleString() + ' with a frequency; '
+    + d.n_palindromic_skipped.toLocaleString() + ' A/T or C/G SNPs left out). '
+    + 'r = <b>' + (d.r == null ? '–' : d.r.toFixed(4)) + '</b>; best fit: <b>' + esc(popLab(d.best_pop || '')) + '</b>. '
+    + 'Possible allele swaps: ' + d.n_swap_suspect.toLocaleString() + ' (' + pct(d.n_swap_suspect) + '); differences above 0.2: '
+    + d.n_large_diff.toLocaleString() + ' (' + pct(d.n_large_diff) + '); alleles on the other strand: ' + d.n_strand_flipped.toLocaleString() + '.'
+    + (d.minor_allele_freq ? ' The column never exceeds 0.5, so it was read as a minor-allele frequency and compared with gnomAD\'s minor-allele frequency (allele swaps cannot be seen).' : '')
+    + '<div style="color:#64748b;margin-top:0.2rem">r by gnomAD population: ' + rows + '</div></div>'
+    + (warn.length ? '<div style="background:#fef2f2;color:#991b1b;padding:0.45rem 0.7rem;border-radius:6px;font-size:0.8rem;margin-top:0.5rem">Check: ' + warn.map(esc).join('; ') + '.</div>'
+      : '<div style="background:#ecfdf5;color:#065f46;padding:0.45rem 0.7rem;border-radius:6px;font-size:0.8rem;margin-top:0.5rem">The frequencies agree with gnomAD.</div>');
+}
+
+function gnomadScatterSvg(d) {
+  var W = 300, H = 260, L = 40, R = 10, T = 10, B = 36;
+  var X = function (v) { return L + (W - L - R) * v; }, Y = function (v) { return H - B - (H - T - B) * v; };
+  var pts = (d.points || []).map(function (p) {
+    var off = Math.abs(p[1] - p[0]) > 0.2;
+    return '<circle cx="' + X(p[0]).toFixed(1) + '" cy="' + Y(p[1]).toFixed(1) + '" r="1.6" fill="' + (off ? '#dc2626' : '#1e3a8a') + '" fill-opacity="0.55"/>';
+  }).join('');
+  var ticks = '';
+  [0, 0.25, 0.5, 0.75, 1].forEach(function (t) {
+    ticks += '<text x="' + X(t) + '" y="' + (H - B + 14) + '" text-anchor="middle">' + t + '</text>'
+      + '<text x="' + (L - 6) + '" y="' + (Y(t) + 4) + '" text-anchor="end">' + t + '</text>';
+  });
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" style="width:300px;max-width:100%;height:auto;background:#fff" font-family="Arial, sans-serif" font-size="10" fill="#334155">'
+    + '<line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(1) + '" y2="' + Y(1) + '" stroke="#94a3b8"/>'
+    + pts
+    + '<line x1="' + L + '" y1="' + (H - B) + '" x2="' + (W - R) + '" y2="' + (H - B) + '" stroke="#64748b"/><line x1="' + L + '" y1="' + T + '" x2="' + L + '" y2="' + (H - B) + '" stroke="#64748b"/>' + ticks
+    + '<text x="' + ((L + W - R) / 2) + '" y="' + (H - 4) + '" text-anchor="middle">gnomAD ' + esc(d.pop || '') + ' frequency</text>'
+    + '<text transform="translate(11,' + ((T + H - B) / 2) + ') rotate(-90)" text-anchor="middle">Dataset frequency</text></svg>';
 }
 
 function submitGwasQcIntercept(projectId) {
@@ -3106,7 +3554,7 @@ loadLocusMatrixJobs();
 setInterval(loadProjects, 10000);
 
 // ═══════════════════════════════════════════════════════════════
-// Example data: the article's 30 datasets (results only), downloaded from Zenodo and merged in.
+// Example data: the article's 35 datasets (results only), downloaded from Zenodo and merged in.
 // The banner shows until it is installed or dismissed; the toolbar's "Example data" brings it back.
 // ═══════════════════════════════════════════════════════════════
 var exdataTimer = null, exdataForced = false;
@@ -3129,7 +3577,7 @@ function exdataRender(st) {
     el.style.display = 'block';
     el.innerHTML = '<div class="ex-row"><div class="ex-text ex-ok"><b>' + (job.kind === 'import' ? 'Import finished.' : 'Example data added.') + '</b> '
       + esc(job.message || '') + '.' + (job.kind === 'import' ? ' Projects without their summary statistics are marked <i>Example data</i> (results only).'
-        : ' The projects are marked <i>Example data</i>; the cross-dataset run over all 30 is in Cross-dataset runs below.') + '</div>'
+        : ' The projects are marked <i>Example data</i>; the cross-dataset run over all 35 is in Cross-dataset runs below.') + '</div>'
       + '<button class="btn btn-secondary" onclick="exdataHide()">Close</button></div>';
     return;
   }
@@ -3148,7 +3596,7 @@ function exdataRender(st) {
   if (st.installed === 'present') lines.push('All ' + st.projects_total + ' example projects are already in this workspace.');
   else if (st.installed) lines.push('Already installed (version ' + esc(st.installed) + '). Installing again only adds what is missing.');
   else if (st.projects_present > 0) lines.push(st.projects_present + ' of the ' + st.projects_total + ' example projects are already here; installing adds the rest and leaves those as they are.');
-  var sub = '30 GWAS datasets across 6 diseases, with every analysis already run: browse them without processing anything. '
+  var sub = '35 GWAS datasets across 7 diseases, with every analysis already run: browse them without processing anything. '
     + 'Results only: the original summary statistics are not included.';
   var err = job && job.done && (job.error || job.cancelled)
     ? '<div class="ex-sub ' + (job.error ? 'ex-err' : '') + '">' + esc(job.error || job.message || 'Cancelled.') + '</div>' : '';
